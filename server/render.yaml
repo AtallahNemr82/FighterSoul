@@ -1,0 +1,14 @@
+services:
+  - type: web
+    name: fightersoul-server
+    runtime: node
+    rootDir: server
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /health
+    plan: free
+    envVars:
+      - key: MIN_PLAYERS
+        value: "2"
+      - key: MAX_PLAYERS
+        value: "100"
