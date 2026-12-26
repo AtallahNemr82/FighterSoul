@@ -1,0 +1,322 @@
+{
+  "kade": {
+    "fullName": "Kade Mercer",
+    "title": "The Rookie",
+    "hp": 100,
+    "speed": 1.0,
+    "armor": 0,
+    "aim": 1.0,
+    "perk": "regen",
+    "weapon": "rifle"
+  },
+  "unit7": {
+    "fullName": "Patch Cooper",
+    "title": "Scrapyard Mechanic",
+    "hp": 110,
+    "speed": 0.95,
+    "armor": 5,
+    "aim": 1.0,
+    "perk": "builder",
+    "weapon": "smg"
+  },
+  "rook": {
+    "fullName": "Rook Calder",
+    "title": "Jungle Recon",
+    "hp": 100,
+    "speed": 1.05,
+    "armor": 0,
+    "aim": 1.0,
+    "perk": "scout",
+    "weapon": "tactical"
+  },
+  "blaze": {
+    "fullName": "Blaze Moreno",
+    "title": "Storm Runner",
+    "hp": 90,
+    "speed": 1.15,
+    "armor": 0,
+    "aim": 0.95,
+    "perk": "jump",
+    "weapon": "shotgun"
+  },
+  "frost": {
+    "fullName": "Frost Ilyna",
+    "title": "Ice Marksman",
+    "hp": 95,
+    "speed": 1.0,
+    "armor": 5,
+    "aim": 1.2,
+    "perk": "sharp",
+    "weapon": "dmr"
+  },
+  "ranger": {
+    "fullName": "Ranger Cole",
+    "title": "Desert Scout",
+    "hp": 100,
+    "speed": 1.0,
+    "armor": 0,
+    "aim": 1.25,
+    "perk": "scout",
+    "weapon": "sniper"
+  },
+  "vector": {
+    "fullName": "Victor \"Vector\" Hale",
+    "title": "Tech Whiz",
+    "hp": 105,
+    "speed": 1.0,
+    "armor": 5,
+    "aim": 1.15,
+    "perk": "ammo",
+    "weapon": "laser"
+  },
+  "vixen": {
+    "fullName": "Vixen Rae",
+    "title": "Rooftop Runner",
+    "hp": 90,
+    "speed": 1.12,
+    "armor": 0,
+    "aim": 1.05,
+    "perk": "jump",
+    "weapon": "burst"
+  },
+  "shade": {
+    "fullName": "Shade",
+    "title": "The Silent",
+    "hp": 95,
+    "speed": 1.08,
+    "armor": 0,
+    "aim": 1.1,
+    "perk": "sharp",
+    "weapon": "crossbow"
+  },
+  "titan": {
+    "fullName": "Titan Volkov",
+    "title": "Juggernaut",
+    "hp": 130,
+    "speed": 0.88,
+    "armor": 15,
+    "aim": 0.9,
+    "perk": "iron",
+    "weapon": "lmg"
+  },
+  "sol": {
+    "fullName": "Sol Amara",
+    "title": "Daybreak Medic",
+    "hp": 100,
+    "speed": 1.05,
+    "armor": 5,
+    "aim": 1.1,
+    "perk": "medic",
+    "weapon": "revolver"
+  },
+  "chrome": {
+    "fullName": "Chrome Delacroix",
+    "title": "Road Racer",
+    "hp": 115,
+    "speed": 0.95,
+    "armor": 10,
+    "aim": 1.0,
+    "perk": "iron",
+    "weapon": "grenade"
+  },
+  "aurora": {
+    "fullName": "Aurora Vale",
+    "title": "Soul Weaver",
+    "hp": 110,
+    "speed": 1.05,
+    "armor": 5,
+    "aim": 1.1,
+    "perk": "regen",
+    "weapon": "heavy"
+  },
+  "omega": {
+    "fullName": "Major Omega Reyes",
+    "title": "Old Campaigner",
+    "hp": 120,
+    "speed": 1.0,
+    "armor": 10,
+    "aim": 1.15,
+    "perk": "ammo",
+    "weapon": "lmg"
+  },
+  "warden": {
+    "fullName": "Warden Kross",
+    "title": "Throne Keeper",
+    "hp": 125,
+    "speed": 0.95,
+    "armor": 12,
+    "aim": 1.05,
+    "perk": "shield",
+    "weapon": "rocket"
+  },
+  "jett": {
+    "fullName": "Jett Okafor",
+    "title": "Storm Courier",
+    "hp": 100,
+    "speed": 1.08,
+    "armor": 0,
+    "aim": 1.0,
+    "perk": "sprinter",
+    "weapon": "smg"
+  },
+  "bruno": {
+    "fullName": "Bruno Kessler",
+    "title": "Demolitionist",
+    "hp": 110,
+    "speed": 0.96,
+    "armor": 5,
+    "aim": 0.95,
+    "perk": "grenadier",
+    "weapon": "autoshot"
+  },
+  "pixel": {
+    "fullName": "Pip \"Pixel\" Park",
+    "title": "Speedrunner",
+    "hp": 100,
+    "speed": 1.02,
+    "armor": 5,
+    "aim": 1.0,
+    "perk": "scavenger",
+    "weapon": "silenced"
+  },
+  "echo": {
+    "fullName": "Echo Reyes",
+    "title": "Sound Hunter",
+    "hp": 105,
+    "speed": 1.03,
+    "armor": 5,
+    "aim": 1.1,
+    "perk": "scout",
+    "weapon": "scoped"
+  },
+  "ironclad": {
+    "fullName": "Bram \"Ironclad\" Okoro",
+    "title": "Blacksmith",
+    "hp": 130,
+    "speed": 0.92,
+    "armor": 15,
+    "aim": 0.95,
+    "perk": "iron",
+    "weapon": "heavyar"
+  },
+  "hex": {
+    "fullName": "Hex Varga",
+    "title": "Plains Hunter",
+    "hp": 100,
+    "speed": 1.04,
+    "armor": 0,
+    "aim": 1.15,
+    "perk": "sharp",
+    "weapon": "hunting"
+  },
+  "volt": {
+    "fullName": "Volt Adeyemi",
+    "title": "Track Star",
+    "hp": 110,
+    "speed": 1.06,
+    "armor": 5,
+    "aim": 1.1,
+    "perk": "ammo",
+    "weapon": "heavyar"
+  },
+  "raven": {
+    "fullName": "Raven Solace",
+    "title": "Rooftop Phantom",
+    "hp": 110,
+    "speed": 1.07,
+    "armor": 5,
+    "aim": 1.1,
+    "perk": "jump",
+    "weapon": "scoped"
+  },
+  "nova": {
+    "fullName": "Nova",
+    "title": "First Into The Storm",
+    "hp": 110,
+    "speed": 1.08,
+    "armor": 5,
+    "aim": 1.1,
+    "perk": "regen",
+    "weapon": "soul"
+  },
+  "s2_deckhand": {
+    "fullName": "Dot Rigging",
+    "title": "Deckhand",
+    "hp": 100,
+    "speed": 1.06,
+    "armor": 0,
+    "aim": 1.0,
+    "perk": "jump",
+    "weapon": "smg"
+  },
+  "s2_quinn": {
+    "fullName": "Coral Quinn",
+    "title": "Cove Smuggler",
+    "hp": 100,
+    "speed": 1.05,
+    "armor": 0,
+    "aim": 1.05,
+    "perk": "scavenger",
+    "weapon": "burst"
+  },
+  "s2_brinewood": {
+    "fullName": "Captain Brinewood",
+    "title": "One-Eyed Captain",
+    "hp": 110,
+    "speed": 1.0,
+    "armor": 5,
+    "aim": 1.1,
+    "perk": "sharp",
+    "weapon": "revolver"
+  },
+  "s2_gale": {
+    "fullName": "Gale Harrow",
+    "title": "Navigator",
+    "hp": 100,
+    "speed": 1.05,
+    "armor": 0,
+    "aim": 1.15,
+    "perk": "scout",
+    "weapon": "dmr"
+  },
+  "s2_barnacle": {
+    "fullName": "Barnacle Bo",
+    "title": "Old Sea Dog",
+    "hp": 125,
+    "speed": 0.93,
+    "armor": 10,
+    "aim": 0.95,
+    "perk": "iron",
+    "weapon": "shotgun"
+  },
+  "s2_marina": {
+    "fullName": "Marina Saltwind",
+    "title": "Sea Witch",
+    "hp": 105,
+    "speed": 1.06,
+    "armor": 5,
+    "aim": 1.1,
+    "perk": "medic",
+    "weapon": "scoped"
+  },
+  "s2_kestrel": {
+    "fullName": "Admiral Kestrel",
+    "title": "Fleet Commander",
+    "hp": 125,
+    "speed": 0.95,
+    "armor": 12,
+    "aim": 1.05,
+    "perk": "shield",
+    "weapon": "heavyar"
+  },
+  "s2_kestrel_gold": {
+    "fullName": "Gilded Admiral Kestrel",
+    "title": "Fleet Commander",
+    "hp": 125,
+    "speed": 0.95,
+    "armor": 12,
+    "aim": 1.05,
+    "perk": "shield",
+    "weapon": "heavyar"
+  }
+}
