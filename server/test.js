@@ -14,7 +14,7 @@ if (fs.existsSync(charCopy)) assert.deepStrictEqual(require('./characters.json')
 if (fs.existsSync(appCopy)) assert.deepStrictEqual(JSON.parse(a), JSON.parse(fs.readFileSync(appCopy, 'utf8')), 'weapons.json differs from app copy');
 
 const PORT = 18080;
-const srv = spawn(process.execPath, [path.join(__dirname, 'server.js')], { env: { ...process.env, PORT, COUNTDOWN: '1' }, stdio: 'inherit' });
+const srv = spawn(process.execPath, [path.join(__dirname, 'server.js')], { env: { ...process.env, PORT, COUNTDOWN: '1', TEAM_WAIT: '2' }, stdio: 'inherit' });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function player(name, weapon) {
@@ -177,7 +177,56 @@ function player(name, weapon) {
     sF({ t: 'wreck', i: 4 }); await sleep(200);
     assert(E.msgs.some((m) => m.t === 'wreck' && m.i === 4) && last(F, E.id).v === -1, 'wreck not shared');
     console.log('✓ cars: running someone over throws them, a wrecked car is wrecked for everyone');
+    // zombies: E's game runs one next to F
+    const stay = async () => { sE({ t: 'state', p: [ep[0], 0, ep[2]], yaw: 0, pitch: 0, w: 'pistol', v: -1, vy: 0, vs: 0 }); sF({ t: 'state', p: [ep[0] + 1, 0, ep[2]], yaw: 0, pitch: 0, w: 'pistol', v: -1, vy: 0, vs: 0 }); await sleep(120); };
+    await stay();
+    const zid = `${E.id}~1`;
+    sE({ t: 'zs', l: [[zid, ep[0] + 2, 0, ep[2], 0, 'chase', 1], ['x~1', 0, 0, 0, 0, 'chase', 1]] }); await sleep(150);
+    const zs = F.msgs.filter((m) => m.t === 'zs').pop();
+    assert(zs && zs.l.length === 1 && zs.l[0][0] === zid, 'zombie not shown to the other player (or a faked one let through)');
+    const zb = last(E, F.id); sE({ t: 'zclaw', id: F.id, z: zid }); await sleep(250); const za = last(E, F.id);
+    assert(zb.hp + zb.sh - za.hp - za.sh === 12, 'claw did the wrong damage');
+    sE({ t: 'zgrab', id: F.id, z: zid }); await sleep(150); assert(F.msgs.some((m) => m.t === 'zgrab' && m.z === zid), 'grab not passed on');
+    sF({ t: 'zfree', z: zid }); sF({ t: 'zhit', z: zid, dmg: 50, d: [0, 1] }); await sleep(150);
+    assert(E.msgs.some((m) => m.t === 'zfree') && E.msgs.some((m) => m.t === 'zhit' && m.dmg === 50), 'breaking free / shooting it not passed on');
+    sF({ t: 'zbitten' }); await sleep(300); assert(E.msgs.some((m) => m.t === 'turn' && m.id === F.id), 'the bite was not shown to others');
+    await sleep(5900); assert(E.msgs.some((m) => m.t === 'kill' || m.t === 'elim' || m.t === 'dead' || m.t === 'end'), 'bitten player never died');
+    console.log('✓ zombies: seen by others, claws, grab / break free, a bite turns you and then you are out');
     E.ws.close(); F.ws.close();
+    // ---- teams: duos with a code, others filled in, no friendly fire, the team wins together
+    const guest = (name) => { const ws = new WebSocket(`ws://localhost:${PORT}`), p = { ws, name, msgs: [], id: null, start: null, s: (o) => ws.send(JSON.stringify(o)), last: (t) => p.msgs.filter((m) => m.t === t).pop() };
+      ws.on('message', (d) => { const m = JSON.parse(d); p.msgs.push(m); if (m.t === 'welcome') p.id = m.id; if (m.t === 'start') p.start = m; }); ws.on('open', () => p.s({ t: 'hello', name, skin: 'kade', weapon: 'rifle' })); return p; };
+    const [G, H2, I, J, K] = ['Gus', 'Hal', 'Ida', 'Joe', 'Kim'].map(guest);
+    await sleep(400);
+    G.s({ t: 'party', a: 'create', size: 2 }); await sleep(120);
+    const code = G.last('party').code; assert(/^[A-Z]{4}$/.test(code), 'no team code');
+    H2.s({ t: 'party', a: 'join', code: 'QQQQ' === code ? 'ZZZZ' : 'QQQQ' }); await sleep(100); assert.strictEqual(H2.last('partyerr').why, 'none');
+    H2.s({ t: 'party', a: 'join', code: code.toLowerCase() }); await sleep(120);
+    assert(G.last('party').members.length === 2 && H2.last('party').leader === G.id, 'friend not in the team');
+    I.s({ t: 'party', a: 'join', code }); await sleep(100); assert.strictEqual(I.last('partyerr').why, 'full');
+    H2.s({ t: 'party', a: 'start' }); await sleep(100); assert(!H2.last('queue'), 'only the leader starts');
+    G.s({ t: 'party', a: 'start' }); await sleep(1500); assert(!G.start && G.last('queue').needed === 3, 'one team alone must not start');
+    G.s({ t: 'unqueue' }); await sleep(100); assert(H2.last('queue').off, 'team did not stop together'); G.s({ t: 'party', a: 'start' });
+    I.s({ t: 'queue', size: 2 }); J.s({ t: 'queue', size: 2 }); K.s({ t: 'queue', size: 1 });
+    for (let i = 0; i < 40 && !(G.start && J.start); i++) await sleep(100);
+    assert(G.start && H2.start && I.start && J.start && !K.start, 'duos did not start (or a solo player got in)');
+    const tm = (p) => G.start.players.find((q) => q.id === p.id).team;
+    assert(G.start.size === 2 && tm(G) === tm(H2) && tm(I) === tm(J) && tm(G) !== tm(I), 'wrong teams');
+    const sp = (p) => G.start.players.find((q) => q.id === p.id).spawn;
+    assert(Math.hypot(sp(G)[0] - sp(H2)[0], sp(G)[2] - sp(H2)[2]) < 3.5, 'teammates start apart');
+    const fire = (a, b, n) => (async () => { const o = [sp(a)[0], 1, sp(a)[2]], v = [sp(b)[0] - o[0], 0, sp(b)[2] - o[2]], l = Math.hypot(...v); for (let i = 0; i < n; i++) { a.s({ t: 'shot', w: 'rifle', o, d: v.map((x) => x / l), hits: [{ id: b.id, head: false }] }); await sleep(260); } })();
+    await fire(G, H2, 2); assert(!G.msgs.some((m) => m.t === 'hit' && m.target === H2.id), 'friendly fire!');
+    I.ws.close(); await sleep(200); assert(!G.last('end'), 'ended while a whole team was still in');
+    H2.ws.close(); await sleep(200); assert(!G.last('end'), 'ended although both teams have a player left');
+    J.ws.close(); await sleep(250);
+    const fin = G.last('end'); assert(fin && fin.team === tm(G) && fin.standings.filter((q) => q.place === 1).length === 2 && fin.standings.filter((q) => q.place === 2).length === 2, 'team result wrong');
+    console.log('✓ teams: codes, full teams, leader starts, right teams, side by side, no friendly fire, team places');
+    // two lone players in squads: after a while they play each other
+    const [L1, L2] = ['Lee', 'Lou'].map(guest); await sleep(300); L1.s({ t: 'queue', size: 4 }); L2.s({ t: 'queue', size: 4 });
+    await sleep(700); assert(L1.last('queue').soon != null && !L1.start); for (let i = 0; i < 60 && !L1.start; i++) await sleep(100);
+    assert(L1.start && L1.start.players[0].team !== L1.start.players[1].team, 'the two should be opponents');
+    console.log('✓ teams: nobody waits forever');
+    for (const p of [G, K, L1, L2]) p.ws.close();
     console.log('\nALL SERVER TESTS PASSED');
     srv.kill();
     process.exit(0);

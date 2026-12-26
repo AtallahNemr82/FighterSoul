@@ -13,15 +13,13 @@ const MIN_PLAYERS = Number(process.env.MIN_PLAYERS || 2);
 const MAX_PLAYERS = Number(process.env.MAX_PLAYERS || 100);
 const COUNTDOWN = Number(process.env.COUNTDOWN || 10); // seconds after MIN_PLAYERS join
 const TICK_HZ = 15;
-const BIOMES = ['meadow', 'autumn', 'desert', 'jungle', 'snow', 'dusk', 'rain', 'volcano', 'night', 'neon'];
+const BIOMES = ['meadow', 'autumn', 'desert', 'jungle', 'snow', 'dusk', 'rain', 'volcano', 'night', 'neon', 'west', 'city'];
 const SKINS = Object.keys(require('./characters.json')); // every character (incl. Season 2 battle pass ones)
 const HEX = /^#[0-9a-fA-F]{6}$/;
 const cleanLook = (l) => (l && HEX.test(l.outfit) && HEX.test(l.glow) && ['core', 'tactical', 'none', 'katana', 'jetpack', 'holo', 'wings', 'drone'].includes(l.pack) ? { outfit: l.outfit, glow: l.glow, pack: l.pack } : undefined);
 
 let nextId = 1;
 const clients = new Map(); // id -> client
-let queue = []; // client ids
-let countdownAt = null; // ms timestamp when queued match will start
 const matches = new Map();
 
 // ------------------------------------------------------------------ helpers
@@ -41,24 +39,107 @@ function pointRayDist(p, o, d) {
 }
 
 // ------------------------------------------------------------------ matchmaking
+// One waiting line per team size (1 = everyone for themselves). A line holds GROUPS: one player looking for
+// teammates, or friends who made a team together. Groups are never split up; free places are filled with others.
+const lines = { 1: null, 2: null, 3: null, 4: null };
+for (const k of Object.keys(lines)) lines[k] = { size: Number(k), groups: [], at: null };
+const heads = (L) => L.groups.reduce((n, g) => n + g.ids.length, 0);
+const TEAM_WAIT = Number(process.env.TEAM_WAIT || 40); // seconds: after this, two groups play each other even if teams aren't full
+const neededFor = (L) => (L.size === 1 ? MIN_PLAYERS : Math.max(MIN_PLAYERS, L.size + 1));
+
+function lineReady(L) {
+  const n = heads(L);
+  if (n >= neededFor(L) && L.groups.length >= 2) return true;
+  if (L.size > 1 && L.groups.length >= 2 && n >= MIN_PLAYERS) return now() - Math.min(...L.groups.map((g) => g.since)) >= TEAM_WAIT * 1000;
+  return false;
+}
 function broadcastQueue() {
-  const countdown = countdownAt ? Math.max(0, Math.ceil((countdownAt - now()) / 1000)) : undefined;
-  for (const id of queue) send(clients.get(id), { t: 'queue', count: queue.length, needed: MIN_PLAYERS, countdown });
+  for (const L of Object.values(lines)) {
+    if (!L.groups.length) continue;
+    const n = heads(L), countdown = L.at ? Math.max(0, Math.ceil((L.at - now()) / 1000)) : undefined;
+    const soon = !L.at && L.size > 1 && L.groups.length >= 2 ? Math.max(0, Math.ceil(TEAM_WAIT - (now() - Math.min(...L.groups.map((g) => g.since))) / 1000)) : undefined;
+    for (const g of L.groups) for (const id of g.ids) send(clients.get(id), { t: 'queue', size: L.size, count: n, needed: neededFor(L), countdown, soon });
+  }
 }
 
 function updateQueue() {
-  queue = queue.filter((id) => clients.has(id) && clients.get(id).state === 'queue');
-  if (queue.length >= MAX_PLAYERS) return startMatch(queue.splice(0, MAX_PLAYERS));
-  if (queue.length >= MIN_PLAYERS) {
-    if (!countdownAt) countdownAt = now() + COUNTDOWN * 1000;
-    if (now() >= countdownAt) {
-      countdownAt = null;
-      return startMatch(queue.splice(0, MAX_PLAYERS));
-    }
-  } else countdownAt = null;
+  for (const L of Object.values(lines)) {
+    for (const g of L.groups) g.ids = g.ids.filter((id) => clients.has(id) && clients.get(id).state === 'queue');
+    L.groups = L.groups.filter((g) => g.ids.length);
+    if (!lineReady(L)) { L.at = null; continue; }
+    if (!L.at) L.at = now() + COUNTDOWN * 1000;
+    if (heads(L) < MAX_PLAYERS && now() < L.at) continue;
+    L.at = null;
+    const go = [], stay = [];
+    let n = 0;
+    for (const g of L.groups) if (n + g.ids.length <= MAX_PLAYERS) { go.push(g); n += g.ids.length; } else stay.push(g);
+    L.groups = stay;
+    startMatch(makeTeams(L.size, go), L.size);
+  }
 }
 
-function startMatch(ids) {
+/** Put groups together into teams of at most `size`: as even as possible, never splitting a group, always two teams or more. */
+function makeTeams(size, groups) {
+  const list = groups.map((g) => [...g.ids]).sort((a, b) => b.length - a.length);
+  if (size === 1) return list.flat().map((id) => [id]);
+  const n = list.reduce((k, g) => k + g.length, 0);
+  const teams = Array.from({ length: Math.min(list.length, Math.max(2, Math.ceil(n / size))) }, () => []);
+  for (const g of list) {
+    const fit = teams.filter((t) => t.length + g.length <= size).sort((a, b) => a.length - b.length)[0];
+    if (fit) fit.push(...g); else teams.push(g);
+  }
+  return teams.filter((t) => t.length);
+}
+function leaveLines(id) { for (const L of Object.values(lines)) for (const g of L.groups) g.ids = g.ids.filter((x) => x !== id); }
+
+// ---- teams made by friends: one makes a team and gets a 4-letter code, the others type it in
+const parties = new Map(); // code -> { code, size, ids (the first one is the leader) }
+const LETTERS = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+const tellParty = (P) => { for (const id of P.ids) send(clients.get(id), { t: 'party', code: P.code, size: P.size, leader: P.ids[0], members: P.ids.map((x) => ({ id: x, name: clients.get(x)?.name || 'Player', skin: clients.get(x)?.skin })) }); };
+function leaveParty(c) {
+  const P = parties.get(c.party);
+  c.party = null;
+  if (!P) return;
+  P.ids = P.ids.filter((id) => id !== c.id);
+  if (P.ids.length) tellParty(P); else parties.delete(P.code);
+}
+function onParty(c, msg) {
+  if (!c.name || c.state === 'match') return;
+  const size = [2, 3, 4].includes(msg.size) ? msg.size : 2;
+  if (msg.a === 'leave') { leaveLines(c.id); if (c.state === 'queue') c.state = 'lobby'; leaveParty(c); return; }
+  if (msg.a === 'create' || msg.a === 'join') {
+    let code = String(msg.code || '').toUpperCase().replace(/[^A-Z]/g, '').slice(0, 4);
+    let P = msg.a === 'join' ? parties.get(code) : null;
+    if (msg.a === 'join' && !P && !(msg.again && code.length === 4)) return send(c, { t: 'partyerr', why: 'none' });
+    if (P && !P.ids.includes(c.id) && P.ids.length >= P.size) return send(c, { t: 'partyerr', why: 'full' });
+    if (P && P.ids.includes(c.id)) return tellParty(P);
+    leaveLines(c.id); c.state = 'lobby'; leaveParty(c);
+    if (!P) {
+      if (msg.a === 'create') do code = Array.from({ length: 4 }, () => LETTERS[Math.floor(Math.random() * LETTERS.length)]).join(''); while (parties.has(code));
+      parties.set(code, (P = { code, size, ids: [] })); // ("again": the first one back from a match opens the same team again)
+    }
+    P.ids.push(c.id); c.party = P.code;
+    // someone joining a team that is already looking for a match goes along with it
+    const g = lines[P.size].groups.find((q) => q.party === P.code);
+    if (g && g.ids.length) { g.ids.push(c.id); c.state = 'queue'; }
+    tellParty(P);
+    broadcastQueue();
+    return;
+  }
+  if (msg.a === 'start') {
+    const P = parties.get(c.party);
+    if (!P || P.ids[0] !== c.id) return;
+    const ids = P.ids.filter((id) => clients.has(id) && clients.get(id).state === 'lobby');
+    if (!ids.length) return;
+    for (const id of ids) clients.get(id).state = 'queue';
+    lines[P.size].groups.push({ ids, since: now(), party: P.code });
+    updateQueue();
+    broadcastQueue();
+  }
+}
+
+function startMatch(teams, size = 1) {
+  const ids = teams.flat(), teamOf = new Map(teams.flatMap((t, k) => t.map((id, i) => [id, { k, i, n: t.length }])));
   const id = 'm' + nextId++;
   const n = ids.length;
   // half-width in metres, in whole 100 m map blocks: 2 players = 800 m across, 24+ players = 1.8 km (20 x the old area)
@@ -72,13 +153,15 @@ function startMatch(ids) {
   const startAngle = Math.random() * Math.PI * 2;
   ids.forEach((cid, i) => {
     const c = clients.get(cid);
-    const a = startAngle + (i / n) * Math.PI * 2;
-    const r = n > 12 ? ring * Math.sqrt(0.08 + 0.92 * ((i * 0.618034) % 1)) : ring; // big lobbies fill the circle, small ones stand round it
-    const p = [mid[0] + Math.sin(a) * r, 0, mid[1] + Math.cos(a) * r];
+    // teams stand round the ring; teammates start side by side
+    const T = teamOf.get(cid), a = startAngle + (T.k / teams.length) * Math.PI * 2;
+    const r = n > 12 ? ring * Math.sqrt(0.08 + 0.92 * ((T.k * 0.618034) % 1)) : ring; // big lobbies fill the circle, small ones stand round it
+    const off = (T.i - (T.n - 1) / 2) * 3;
+    const p = [mid[0] + Math.sin(a) * r + Math.cos(a) * off, 0, mid[1] + Math.cos(a) * r - Math.sin(a) * off];
     c.state = 'match';
     c.matchId = id;
     players.set(cid, {
-      id: cid, name: c.name, skin: c.skin, look: c.look, nameFx: c.nameFx, banner: c.banner, p, yaw: a + Math.PI, pitch: 0, w: c.weapon,
+      id: cid, team: T.k, name: c.name, skin: c.skin, look: c.look, nameFx: c.nameFx, banner: c.banner, p, yaw: a + Math.PI, pitch: 0, w: c.weapon,
       hp: (CHARS[c.skin] || CHARS.kade).hp, sh: (CHARS[c.skin] || CHARS.kade).perk === 'shield' ? 100 : 50, alive: true, perk: (CHARS[c.skin] || CHARS.kade).perk, lastHurt: 0, kills: 0, place: 0,
       allowed: new Set([c.weapon, (CHARS[c.skin] || CHARS.kade).weapon, 'shotgun', 'rifle', 'pistol', 'pickaxe'].filter((w) => WEAPONS[w] && w !== 'minigun' && ['hitscan', 'laser', 'melee'].includes(WEAPONS[w].type)).concat((CHARS[c.skin] || CHARS.kade).perk === 'grenadier' ? ['frag'] : [])), // the minigun comes only with the Juggernaut suit
       maxHp: (CHARS[c.skin] || CHARS.kade).hp, maxSh: 100, jugg: null, v: -1, vy: 0, vs: 0, carHits: new Map(), lastHeal: 0, lastBlast: 0, lastPhit: 0,
@@ -88,17 +171,17 @@ function startMatch(ids) {
   });
   const m = {
     id, seed, mapSize, biome: BIOMES[Math.floor(Math.random() * BIOMES.length)],
-    players, started: now(), over: false,
+    size, players, started: now(), over: false,
     taken: new Set(), chests: new Set(), vaults: new Set(), racks: new Set(), wrecks: new Set(), // loot is shared: each item / chest / suit once
     storm: { cx: mid[0] + (Math.random() - 0.5) * ring * 0.8, cz: mid[1] + (Math.random() - 0.5) * ring * 0.8, r: mapSize * 1.5, fromR: 0, toR: 0, state: 'wait', t: 45 + Math.round(mapSize * 0.05), dur: 20, phase: 0, tick: 1 },
   };
   matches.set(id, m);
   const startMsg = {
-    t: 'start', matchId: id, seed, biome: m.biome, mapSize, structures: 0,
-    players: [...players.values()].map((p) => ({ id: p.id, name: p.name, skin: p.skin, look: p.look, nameFx: p.nameFx, banner: p.banner, spawn: p.p })),
+    t: 'start', matchId: id, seed, biome: m.biome, mapSize, structures: 0, size,
+    players: [...players.values()].map((p) => ({ id: p.id, team: p.team, name: p.name, skin: p.skin, look: p.look, nameFx: p.nameFx, banner: p.banner, spawn: p.p })),
   };
   for (const cid of ids) send(clients.get(cid), startMsg);
-  console.log(`[match ${id}] started with ${n} players`);
+  console.log(`[match ${id}] started with ${n} players${size > 1 ? ` in ${teams.length} teams of up to ${size}` : ''}`);
 }
 
 // ------------------------------------------------------------------ match logic
@@ -112,13 +195,19 @@ function aliveCount(m) {
   return n;
 }
 
+const aliveTeams = (m) => new Set([...m.players.values()].filter((p) => p.alive).map((p) => p.team));
+/** Teammates can't hurt each other. */
+const friends = (m, a, b) => !!a && !!b && a !== b && m.size > 1 && a.team === b.team;
+
 function killPlayer(m, victim, killer, why) {
   if (!victim.alive) return;
   victim.alive = false;
+  victim.turn = 0;
   victim.diedAt = now();
   victim.hp = 0;
   victim.v = -1; // out of the car they were driving
-  victim.place = aliveCount(m) + 1;
+  if (m.size === 1) victim.place = aliveCount(m) + 1;
+  else { const left = aliveTeams(m); if (!left.has(victim.team)) for (const p of m.players.values()) if (p.team === victim.team) p.place = left.size + 1; } // (a team's place is settled when its last player is out)
   if (killer && killer !== victim) killer.kills++;
   bcast(m, { t: 'kill', victim: victim.id, killer: killer ? killer.id : null, kills: killer ? killer.kills : 0, why });
   checkEnd(m);
@@ -127,12 +216,12 @@ function killPlayer(m, victim, killer, why) {
 function checkEnd(m) {
   if (m.over) return;
   const alive = [...m.players.values()].filter((p) => p.alive);
-  if (alive.length <= 1) {
+  if (aliveTeams(m).size <= 1) {
     m.over = true;
     const winner = alive[0] || null;
-    if (winner) winner.place = 1;
-    const standings = [...m.players.values()].map((p) => ({ id: p.id, name: p.name, kills: p.kills, place: p.place }));
-    bcast(m, { t: 'end', winner: winner ? winner.id : null, standings });
+    if (winner) for (const p of m.players.values()) if (p.team === winner.team) p.place = 1;
+    const standings = [...m.players.values()].map((p) => ({ id: p.id, team: p.team, name: p.name, kills: p.kills, place: p.place }));
+    bcast(m, { t: 'end', winner: winner ? winner.id : null, team: winner ? winner.team : null, standings });
     console.log(`[match ${m.id}] ended, winner ${winner ? winner.name : 'none'}`);
     setTimeout(() => {
       for (const p of m.players.values()) {
@@ -144,14 +233,15 @@ function checkEnd(m) {
   }
 }
 
-function applyDamage(m, target, dmg, by) {
+function applyDamage(m, target, dmg, by, why) {
+  if (target.turn) return; // bitten: already lost
   dmg = Math.max(1, Math.round(dmg * (1 - (target.armor || 0) / 100)));
   target.lastHurt = now();
   const fromShield = Math.min(target.sh, dmg);
   target.sh -= fromShield;
   target.hp -= dmg - fromShield;
-  bcast(m, { t: 'hit', target: target.id, by: by ? by.id : null, hp: Math.max(0, Math.round(target.hp)), sh: Math.round(target.sh), dmg });
-  if (target.hp <= 0) killPlayer(m, target, by, by ? undefined : 'self');
+  bcast(m, { t: 'hit', target: target.id, by: by ? by.id : null, hp: Math.max(0, Math.round(target.hp)), sh: Math.round(target.sh), dmg, z: why === 'claw' ? 1 : undefined });
+  if (target.hp <= 0) killPlayer(m, target, by, by ? undefined : why || 'self');
 }
 
 // JUGGERNAUT armour (same numbers as the game): bullets only hurt through the broken visor or where a part's armour is gone
@@ -199,7 +289,7 @@ function onShot(c, m, msg) {
   const dmgBy = new Map();
   for (const h of hits) {
     const target = m.players.get(h && h.id);
-    if (!target || !target.alive || target === me) continue;
+    if (!target || !target.alive || target === me || friends(m, me, target)) continue;
     // lag compensation: accept if the ray passes near any position the target had in the last 600ms
     let best = Infinity, bestHead = Infinity, along = 0;
     for (const s of [...target.hist, { t, p: target.p }]) {
@@ -236,13 +326,15 @@ function tickMatch(m, dt) {
     s.phase++; // final circle keeps getting deadlier
     s.t = 15;
   }
+  // bitten by a zombie: they turn, and a few seconds later they're gone
+  for (const p of m.players.values()) if (p.alive && p.turn && now() > p.turn) { killPlayer(m, p, null, 'zombie'); if (m.over) return; }
   s.tick -= dt;
   if (s.tick <= 0) {
     s.tick = 1;
     const DPS = [1, 1, 2, 5, 8, 16, 32];
     const dps = DPS[Math.min(DPS.length - 1, s.phase)];
     for (const p of m.players.values()) {
-      if (!p.alive) continue;
+      if (!p.alive || p.turn) continue;
       if (Math.hypot(p.p[0] - s.cx, p.p[2] - s.cz) > s.r) {
         p.hp -= dps;
         p.lastHurt = now();
@@ -299,12 +391,26 @@ function onMessage(c, raw) {
       send(c, { t: 'welcome', id: c.id, online: clients.size });
       break;
     case 'queue':
+      // solo, or one player looking for teammates (`size` 2, 3 or 4)
       if (c.state === 'lobby' && c.name) {
+        const size = [1, 2, 3, 4].includes(msg.size) ? msg.size : 1;
+        leaveParty(c);
         c.state = 'queue';
-        queue.push(c.id);
+        lines[size].groups.push({ ids: [c.id], since: now() });
+        updateQueue();
+      }
+      broadcastQueue();
+      break;
+    case 'unqueue': // back to choosing a mode (a team that is waiting stops as a whole)
+      if (c.state === 'queue') {
+        const P = parties.get(c.party);
+        for (const id of P ? P.ids : [c.id]) { const q = clients.get(id); if (q && q.state === 'queue') { q.state = 'lobby'; leaveLines(id); send(q, { t: 'queue', off: 1 }); } }
         updateQueue();
         broadcastQueue();
       }
+      break;
+    case 'party':
+      onParty(c, msg);
       break;
     case 'state': {
       const m = matches.get(c.matchId);
@@ -421,7 +527,7 @@ function onMessage(c, raw) {
       let R = w.splash * ((CHARS[me.skin] || {}).perk === 'grenadier' ? 1.2 : 1);
       for (const id of Array.isArray(msg.ids) ? msg.ids.slice(0, 32) : []) {
         const target = m.players.get(id);
-        if (!target || !target.alive) continue;
+        if (!target || !target.alive || friends(m, me, target)) continue;
         const d = Math.hypot(target.p[0] - msg.p[0], target.p[1] + 1 - msg.p[1], target.p[2] - msg.p[2]);
         if (d > R + 1.5) continue; // a little slack for movement
         let dmg = Math.round(w.damage * (1 - 0.6 * Math.min(1, d / R)) * (target === me ? 0.5 : 1));
@@ -437,7 +543,7 @@ function onMessage(c, raw) {
       const me = m && m.players.get(c.id);
       const w = WEAPONS[msg.w];
       const target = m && m.players.get(msg.id);
-      if (!me || !w || !p_ok(me, msg.w) || !target || !target.alive || target === me) return;
+      if (!me || !w || !p_ok(me, msg.w) || !target || !target.alive || target === me || friends(m, me, target)) return;
       if (t - me.lastPhit < (1000 / (w.fireRate || 1)) * 0.8) return;
       if (Math.hypot(target.p[0] - me.p[0], target.p[2] - me.p[2]) > (w.range || 80) + 5) return;
       me.lastPhit = t;
@@ -452,7 +558,7 @@ function onMessage(c, raw) {
       const m = matches.get(c.matchId);
       const me = m && m.players.get(c.id);
       const target = m && m.players.get(msg.id);
-      if (!me || !me.alive || me.v < 0 || !target || !target.alive || target === me || !isNum(msg.s)) return;
+      if (!me || !me.alive || me.v < 0 || !target || !target.alive || target === me || friends(m, me, target) || !isNum(msg.s)) return;
       if (Math.hypot(target.p[0] - me.p[0], target.p[2] - me.p[2]) > 5) return;
       if (t - (me.carHits.get(target.id) || 0) < 700) return;
       me.carHits.set(target.id, t);
@@ -515,11 +621,65 @@ function onMessage(c, raw) {
       bcast(m, { t: 'jugg', id: c.id, r: msg.r }, c.id);
       break;
     }
+    // ---- zombies: each player's game runs the ones around that player; the server passes them on and does the harm
+    case 'zs': {
+      const m = matches.get(c.matchId);
+      const me = m && m.players.get(c.id);
+      if (!me || !Array.isArray(msg.l) || t - (me.lastZ || 0) < 60) return;
+      me.lastZ = t;
+      const l = msg.l.slice(0, 8).filter((z) => Array.isArray(z) && typeof z[0] === 'string' && z[0].startsWith(c.id + '~') && z[0].length < 24 && [z[1], z[2], z[3], z[4]].every(isNum) && ['roam', 'chase', 'swipe', 'grab', 'stun', 'dead'].includes(z[5]) && Math.hypot(z[1] - me.p[0], z[3] - me.p[2]) < 160)
+        .map((z) => [z[0], z[1], z[2], z[3], z[4], z[5], isNum(z[6]) ? z[6] : 0]);
+      me.zs = new Map(l.filter((z) => z[5] !== 'dead').map((z) => [z[0], z]));
+      const json = JSON.stringify({ t: 'zs', id: c.id, l });
+      for (const p of m.players.values()) {
+        if (p === me || Math.hypot(p.p[0] - me.p[0], p.p[2] - me.p[2]) > 260) continue;
+        const q = clients.get(p.id);
+        if (q && q.ws.readyState === 1) q.ws.send(json);
+      }
+      break;
+    }
+    case 'zclaw': case 'zgrab': {
+      const m = matches.get(c.matchId);
+      const me = m && m.players.get(c.id);
+      const target = m && m.players.get(msg.id);
+      const z = me && me.zs && me.zs.get(msg.z);
+      if (!z || !target || !target.alive || target.turn || t - (me.lastClaw || 0) < 150) return;
+      if (Math.hypot(z[1] - target.p[0], z[3] - target.p[2]) > 4.5) return;
+      me.lastClaw = t;
+      if (msg.t === 'zclaw') applyDamage(m, target, 12, null, 'claw');
+      else if (target !== me) send(clients.get(target.id), { t: 'zgrab', z: msg.z });
+      break;
+    }
+    case 'zhit': case 'zfree': {
+      // shot at (or pushed away) a zombie that another player's game runs: that game hears about it
+      const m = matches.get(c.matchId);
+      const me = m && m.players.get(c.id);
+      if (!me || typeof msg.z !== 'string') return;
+      const owner = m.players.get(msg.z.split('~')[0]);
+      if (!owner || owner === me) return;
+      if (msg.t === 'zfree') send(clients.get(owner.id), { t: 'zfree', z: msg.z });
+      else if (me.alive && isNum(msg.dmg)) send(clients.get(owner.id), { t: 'zhit', id: c.id, z: msg.z, dmg: Math.max(0, Math.min(400, msg.dmg)), x: msg.x ? 1 : 0, d: Array.isArray(msg.d) && msg.d.length === 2 && msg.d.every(isNum) ? msg.d : undefined });
+      break;
+    }
+    case 'zk': {
+      const m = matches.get(c.matchId);
+      if (m && m.players.has(c.id) && m.players.has(msg.id) && msg.id !== c.id) send(clients.get(msg.id), { t: 'zk' });
+      break;
+    }
+    case 'zbitten': {
+      const m = matches.get(c.matchId);
+      const p = m && m.players.get(c.id);
+      if (!p || !p.alive || p.turn || p.jugg) return;
+      p.turn = t + 5600;
+      p.v = -1;
+      bcast(m, { t: 'turn', id: c.id }, c.id);
+      break;
+    }
     case 'fall': {
       // fall damage is reported by the client; cap it and rate-limit it
       const m = matches.get(c.matchId);
       const p = m && m.players.get(c.id);
-      if (!p || !p.alive || !isNum(msg.dmg) || t - (p.lastFall || 0) < 400) return;
+      if (!p || !p.alive || p.turn || !isNum(msg.dmg) || t - (p.lastFall || 0) < 400) return;
       p.lastFall = t;
       p.lastHurt = t;
       p.hp -= Math.max(0, Math.min(p.maxHp * 1.5, msg.dmg)); // (the game sends a share of max health: 50% from a roof)
@@ -537,7 +697,7 @@ function onMessage(c, raw) {
 const server = http.createServer((req, res) => {
   if (req.url === '/health' || req.url === '/') {
     res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, game: 'FighterSoul', online: clients.size, matches: matches.size, queue: queue.length }));
+    res.end(JSON.stringify({ ok: true, game: 'FighterSoul', online: clients.size, matches: matches.size, queue: Object.values(lines).reduce((n, L) => n + heads(L), 0) }));
     return;
   }
   res.writeHead(404);
@@ -551,8 +711,9 @@ wss.on('connection', (ws) => {
   ws.on('message', (data) => onMessage(c, data.toString()));
   ws.on('close', () => {
     if (c.state === 'match') leaveMatch(c);
+    leaveLines(c.id);
     clients.delete(c.id);
-    queue = queue.filter((id) => id !== c.id);
+    leaveParty(c);
     updateQueue();
     broadcastQueue();
   });
