@@ -3,7 +3,7 @@
 // and validates every shot so players can't simply send "I killed everyone".
 'use strict';
 
-const VERSION = '3.50'; // shown on /health, so you can see which version is really running
+const VERSION = '3.51'; // shown on /health, so you can see which version is really running
 
 //#core-begin  (everything up to #core-end also runs INSIDE the game, for playing without internet: tools/make-core.mjs copies it)
 function createGame(WEAPONS, CHARS, cfg) {
@@ -54,7 +54,7 @@ const MODES = {
 /** Gun Game: every elimination gives you the next one. An elimination with the last one wins. */
 const LADDER = ['rifle', 'smg', 'tactical', 'burst', 'lmg', 'revolver', 'shotgun', 'heavyar', 'silenced', 'dmr', 'autoshot', 'scoped', 'sniper', 'pistol', 'pickaxe'];
 /** Towns where the small modes are played: [seed, biome, x, z] (made with sim/arenas.ts, so the server knows where they are). */
-const ARENAS = [[1000,"west",-250,-250],[1131,"west",-250,-250],[1262,"west",-250,-250],[3931,"city",-250,-250],[4062,"city",-250,-250],[4193,"city",-250,-250],[6862,"desert",-150,-250],[6993,"desert",250,-250],[8816,"snow",-150,50],[8947,"snow",-250,-250],[10770,"meadow",250,-50],[10901,"meadow",-50,250],[12724,"autumn",-150,50],[13701,"jungle",50,150],[14678,"neon",250,-150],[14809,"neon",-150,-150],[16632,"volcano",-250,-250],[17609,"night",-250,-250],[17740,"night",-250,50],[19563,"dusk",-250,-50],[20540,"rain",-250,150]];
+const ARENAS = [[1000,"west",-250,-250],[1131,"west",-250,-250],[1262,"west",-250,-250],[3931,"city",-250,-250],[4062,"city",-250,-250],[6862,"desert",-150,-250],[6993,"desert",250,-250],[8816,"snow",-150,50],[8947,"snow",-250,-250],[10770,"meadow",250,-50],[12724,"autumn",-150,50],[13701,"jungle",50,150],[14678,"neon",250,-150],[14809,"neon",-150,-150],[16632,"volcano",-250,-250],[17609,"night",-250,-250],[17740,"night",-250,50],[19563,"dusk",-250,-50],[20540,"rain",-250,150]];
 const ARENA_SIZE = 400, ARENA_R = 72;
 
 const lines = { 1: null, 2: null, 3: null, 4: null, tdm: null, gun: null, oitc: null, surv: null };
@@ -323,8 +323,8 @@ function killedInMode(m, victim, killer, why) {
 }
 function arm(m, p) {
   const w = m.mode === 'gun' ? LADDER[p.lv] : 'pistol';
-  p.w = w;
-  if (!p.bot) p.allowed = new Set([w, 'pickaxe']);
+  if (p.jugg) p.before = new Set([w, 'pickaxe']); // (a juggernaut keeps the minigun until the suit gives in)
+  else { p.w = w; if (!p.bot) p.allowed = new Set([w, 'pickaxe']); }
   bcast(m, { t: 'arm', id: p.id, w, lv: p.lv, ammo: m.mode === 'oitc' ? 1 : undefined });
 }
 function tellScore(m) {
@@ -338,6 +338,7 @@ function comeBack(m, p) {
     let q = 999; for (const o of m.players.values()) if (o.alive && o !== p && !friends(m, o, p)) q = Math.min(q, Math.hypot(o.p[0] - at[0], o.p[2] - at[2]));
     if (q > bs) { bs = q; best = at; }
   }
+  if (p.jugg) { const C = CHARS[p.skin] || CHARS.kade; p.jugg = null; p.maxHp = C.hp; p.maxSh = 100; p.armor = C.armor; p.allowed = p.before || p.allowed; } // (the suit is gone)
   p.alive = true; p.back = 0; p.turn = 0; p.hp = p.maxHp; p.sh = p.perk === 'shield' ? 100 : 50; p.p = best; p.hist = [{ t: now(), p: best }]; p.lastHurt = now(); p.safe = now() + 1500; p.warp = now() + 2500;
   if (p.bot) p.host = hostFor(m, best, null) || p.host;
   bcast(m, { t: 'spawn', id: p.id, p: best, hp: p.hp, sh: p.sh, host: p.host || undefined });
@@ -495,7 +496,7 @@ function onShot(c, m, msg) {
     const head = !!h.head && bestHead < 0.9 + w.spread * along;
     const falloff = along > w.range * 0.6 ? 0.75 : 1;
     const sharp = (CHARS[me.skin] || {}).perk === 'sharp' ? 1.25 : 1;
-    let dmg = m.mode === 'oitc' ? 999 : Math.round(w.damage * (head ? w.headMult * sharp : 1) * falloff * me.mul);
+    let dmg = m.mode === 'oitc' && !me.jugg ? 999 : Math.round(w.damage * (head ? w.headMult * sharp : 1) * falloff * me.mul);
     if (target.jugg) dmg = juggAbsorb(m, target, h.z, dmg);
     if (dmg > 0) dmgBy.set(target, (dmgBy.get(target) || 0) + dmg);
   }
@@ -914,6 +915,7 @@ function onMessage(c, raw) {
       const p = m && m.players.get(c.id);
       if (!p || !p.alive || p.jugg || !Number.isInteger(msg.r) || msg.r < 0 || msg.r > 9999 || m.racks.has(msg.r)) return;
       m.racks.add(msg.r);
+      p.before = p.allowed;
       p.jugg = { visor: JUGG_VISOR, zones: { ...JUGG_ZONES } };
       p.maxHp = 250; p.maxSh = 250; p.hp = 250; p.sh = 250; p.armor = 0;
       p.allowed = new Set(['minigun', 'pickaxe']);
