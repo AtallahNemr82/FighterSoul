@@ -216,6 +216,21 @@ function player(name, weapon) {
     assert(Math.hypot(sp(G)[0] - sp(H2)[0], sp(G)[2] - sp(H2)[2]) < 3.5, 'teammates start apart');
     const fire = (a, b, n) => (async () => { const o = [sp(a)[0], 1, sp(a)[2]], v = [sp(b)[0] - o[0], 0, sp(b)[2] - o[2]], l = Math.hypot(...v); for (let i = 0; i < n; i++) { a.s({ t: 'shot', w: 'rifle', o, d: v.map((x) => x / l), hits: [{ id: b.id, head: false }] }); await sleep(260); } })();
     await fire(G, H2, 2); assert(!G.msgs.some((m) => m.t === 'hit' && m.target === H2.id), 'friendly fire!');
+    // four seats in a car: one person per seat, and tyres / windows / knocked down things are the same on every screen
+    const st = (p, o = {}) => p.s({ t: 'state', p: sp(p), yaw: 0, pitch: 0, ...o }), seen = (by, of) => G.msgs && by.msgs.filter((m) => m.t === 'snap' && m.players.some((q) => q.id === of.id)).pop().players.find((q) => q.id === of.id);
+    st(G, { v: 7, vb: 1 }); st(H2, { sv: 7, ss: 1 }); await sleep(120); st(I, { sv: 7, ss: 1 }); await sleep(250);
+    assert(seen(J, G).v === 7 && seen(J, H2).sv === 7 && seen(J, H2).ss === 1, 'driver or passenger not seen in the car');
+    assert(I.last('seatdeny') && I.last('seatdeny').i === 7 && !(seen(J, I).sv >= 0), 'two people in one seat');
+    st(I, { sv: 7, ss: 2 }); await sleep(250); assert(seen(J, I).sv === 7 && seen(J, I).ss === 2, 'free seat refused');
+    G.s({ t: 'cdmg', i: 7, k: 't', n: 1 }); G.s({ t: 'cdmg', i: 7, k: 'x', n: 1 }); G.s({ t: 'cdmg', i: 7, k: 'g', n: 9 }); G.s({ t: 'prop', b: 3, k: 12 }); G.s({ t: 'prop', b: -3, k: 12 }); await sleep(150);
+    assert(J.msgs.filter((m) => m.t === 'cdmg').length === 1 && J.last('cdmg').k === 't' && J.msgs.filter((m) => m.t === 'prop').length === 1 && J.last('prop').k === 12, 'car damage not passed on (or nonsense was)');
+    st(I, { gl: 4, jt: 2 }); await sleep(250); assert(seen(J, I).gl === 4 && seen(J, I).jt === 2, 'glider / jet pack not seen');
+    st(I, { gl: 'x', jt: 9 }); await sleep(250); assert(!seen(J, I).gl && !seen(J, I).jt, 'nonsense glider passed on');
+    I.s({ t: 'loot', a: 'drop', n: 'jp.1', k: 'jetpack', p: sp(I) }); await sleep(120); assert(J.msgs.some((m) => m.t === 'loot' && m.a === 'drop' && m.k === 'jetpack'), 'dropped jet pack not seen');
+    console.log('✓ gliders and jet packs: seen by the others, can be dropped');
+    st(I, { sv: 7, ss: 2 }); await sleep(120);
+    G.s({ t: 'wreck', i: 7 }); await sleep(250); assert([G, H2, I].every((p) => !(seen(J, p).sv >= 0) && !(seen(J, p).v >= 0)), 'still sitting in a wreck');
+    console.log('✓ cars: four seats, one person each, tyres / windows / broken things shared, a wreck throws everybody out');
     I.ws.close(); await sleep(200); assert(!G.last('end'), 'ended while a whole team was still in');
     H2.ws.close(); await sleep(200); assert(!G.last('end'), 'ended although both teams have a player left');
     J.ws.close(); await sleep(250);

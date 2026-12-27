@@ -13,6 +13,7 @@ const MIN_PLAYERS = Number(process.env.MIN_PLAYERS || 2);
 const MAX_PLAYERS = Number(process.env.MAX_PLAYERS || 100);
 const COUNTDOWN = Number(process.env.COUNTDOWN || 10); // seconds after MIN_PLAYERS join
 const TICK_HZ = 15;
+const VERSION = '3.40'; // shown on /health, so you can see which version is really running
 const BIOMES = ['meadow', 'autumn', 'desert', 'jungle', 'snow', 'dusk', 'rain', 'volcano', 'night', 'neon', 'west', 'city'];
 const SKINS = Object.keys(require('./characters.json')); // every character (incl. Season 2 battle pass ones)
 const HEX = /^#[0-9a-fA-F]{6}$/;
@@ -164,7 +165,7 @@ function startMatch(teams, size = 1) {
       id: cid, team: T.k, name: c.name, skin: c.skin, look: c.look, nameFx: c.nameFx, banner: c.banner, p, yaw: a + Math.PI, pitch: 0, w: c.weapon,
       hp: (CHARS[c.skin] || CHARS.kade).hp, sh: (CHARS[c.skin] || CHARS.kade).perk === 'shield' ? 100 : 50, alive: true, perk: (CHARS[c.skin] || CHARS.kade).perk, lastHurt: 0, kills: 0, place: 0,
       allowed: new Set([c.weapon, (CHARS[c.skin] || CHARS.kade).weapon, 'shotgun', 'rifle', 'pistol', 'pickaxe'].filter((w) => WEAPONS[w] && w !== 'minigun' && ['hitscan', 'laser', 'melee'].includes(WEAPONS[w].type)).concat((CHARS[c.skin] || CHARS.kade).perk === 'grenadier' ? ['frag'] : [])), // the minigun comes only with the Juggernaut suit
-      maxHp: (CHARS[c.skin] || CHARS.kade).hp, maxSh: 100, jugg: null, v: -1, vy: 0, vs: 0, carHits: new Map(), lastHeal: 0, lastBlast: 0, lastPhit: 0,
+      maxHp: (CHARS[c.skin] || CHARS.kade).hp, maxSh: 100, jugg: null, v: -1, sv: -1, ss: 0, vy: 0, vs: 0, carHits: new Map(), lastHeal: 0, lastBlast: 0, lastPhit: 0,
       armor: (CHARS[c.skin] || CHARS.kade).armor,
       shots: [], lastBuild: 0, hist: [{ t: now(), p }],
     });
@@ -205,7 +206,7 @@ function killPlayer(m, victim, killer, why) {
   victim.turn = 0;
   victim.diedAt = now();
   victim.hp = 0;
-  victim.v = -1; // out of the car they were driving
+  victim.v = -1; victim.sv = -1; // out of the car they were in
   if (m.size === 1) victim.place = aliveCount(m) + 1;
   else { const left = aliveTeams(m); if (!left.has(victim.team)) for (const p of m.players.values()) if (p.team === victim.team) p.place = left.size + 1; } // (a team's place is settled when its last player is out)
   if (killer && killer !== victim) killer.kills++;
@@ -347,7 +348,7 @@ function tickMatch(m, dt) {
   // who gets to hear about whom: people near you 15 times a second, everybody else about once a second (with 100
   // players on a map almost 2 km wide, sending everyone everything would be 10,000 positions per tick)
   m.tick = (m.tick || 0) + 1;
-  const pack = (p) => ({ id: p.id, p: p.p, yaw: p.yaw, pitch: p.pitch, w: p.w, c: p.c || 0, hp: Math.max(0, Math.round(p.hp)), sh: Math.round(p.sh), alive: p.alive, v: p.v ?? -1, vy: p.vy || 0, vf: p.vf, vq: p.vq, r: p.r || 0, vs: p.vs || 0 });
+  const pack = (p) => ({ id: p.id, p: p.p, yaw: p.yaw, pitch: p.pitch, w: p.w, c: p.c || 0, hp: Math.max(0, Math.round(p.hp)), sh: Math.round(p.sh), alive: p.alive, v: p.v ?? -1, vy: p.vy || 0, vf: p.vf, vq: p.vq, r: p.r || 0, vs: p.vs || 0, sv: p.sv >= 0 ? p.sv : undefined, ss: p.sv >= 0 ? p.ss : undefined, vb: p.vb || undefined, gl: p.gl || undefined, jt: p.jt || undefined });
   const all = [...m.players.values()].map((p) => ({ p, json: JSON.stringify(pack(p)) }));
   const tail = JSON.stringify({ storm: [+s.cx.toFixed(2), +s.cz.toFixed(2), +s.r.toFixed(2), s.phase, s.state], stormT: Math.max(0, +s.t.toFixed(1)) }).slice(1);
   all.forEach((me, i) => {
@@ -388,7 +389,7 @@ function onMessage(c, raw) {
       c.look = cleanLook(msg.look);
       c.nameFx = /^name_[a-z]{2,16}$/.test(msg.nameFx) ? msg.nameFx : undefined;
       c.banner = /^banner_[a-z]{2,16}$/.test(msg.banner) ? msg.banner : undefined;
-      send(c, { t: 'welcome', id: c.id, online: clients.size });
+      send(c, { t: 'welcome', id: c.id, online: clients.size, teams: true });
       break;
     case 'queue':
       // solo, or one player looking for teammates (`size` 2, 3 or 4)
@@ -420,19 +421,27 @@ function onMessage(c, raw) {
       const last = p.hist[p.hist.length - 1];
       const dtS = Math.max(0.03, (t - last.t) / 1000);
       const moved = Math.hypot(msg.p[0] - p.p[0], msg.p[2] - p.p[2]);
-      let inCar = Number.isInteger(msg.v) && msg.v >= 0 && msg.v < 5000;
+      // a passenger: which car, which seat (one person per seat)
+      let seat = Number.isInteger(msg.sv) && msg.sv >= 0 && msg.sv < 5000 && [1, 2, 3].includes(msg.ss) && !m.wrecks.has(msg.sv);
+      if (seat && (p.sv !== msg.sv || p.ss !== msg.ss) && [...m.players.values()].some((q) => q !== p && q.alive && q.sv === msg.sv && q.ss === msg.ss)) { seat = false; send(c, { t: 'seatdeny', i: msg.sv }); }
+      const wasSeat = p.sv >= 0;
+      let inCar = !seat && Number.isInteger(msg.v) && msg.v >= 0 && msg.v < 5000;
       if (inCar && p.v !== msg.v && (m.wrecks.has(msg.v) || [...m.players.values()].some((q) => q !== p && q.alive && q.v === msg.v))) {
         inCar = false; // wrecked, or two players got in at the same moment: the first one drives
         send(c, { t: 'cardeny', i: msg.v });
       }
-      if (moved / dtS > (inCar || p.v >= 0 ? 32 : 26) && moved > 2) return; // on foot: sprinting ~10, grappler / zipline ~20 m/s
+      if (moved / dtS > (inCar || p.v >= 0 || seat || wasSeat ? 46 : 26) && moved > 2) return; // on foot: sprinting ~10, grappler / zipline ~20 m/s
       p.v = inCar ? msg.v : -1;
+      p.sv = seat ? msg.sv : -1; p.ss = seat ? msg.ss : 0;
+      p.vb = inCar && Number.isInteger(msg.vb) ? msg.vb & 3 : 0; // turbo, drifting
       p.vy = inCar && isNum(msg.vy) ? msg.vy : 0;
       p.vf = inCar && isNum(msg.vf) ? Math.max(0, Math.min(1, msg.vf)) : undefined; // gas left
       p.vq = inCar && Array.isArray(msg.vq) && msg.vq.length === 3 && msg.vq.every(isNum) ? msg.vq.map((q) => Math.max(-3.2, Math.min(3.2, q))) : undefined; // pitch, lean, wheelie
+      p.gl = !inCar && !seat && Number.isInteger(msg.gl) && msg.gl > 0 && msg.gl < 100 ? msg.gl : 0; // which glider is open (the game knows them by number)
+      p.jt = msg.jt === 1 || msg.jt === 2 ? msg.jt : 0; // jet pack: worn, burning
       p.r = msg.r ? 1 : 0; // knocked down
       if (inCar) { p.lastV = msg.v; p.lastVT = t; }
-      p.vs = inCar && isNum(msg.vs) ? Math.max(-10, Math.min(30, msg.vs)) : 0;
+      p.vs = inCar && isNum(msg.vs) ? Math.max(-10, Math.min(40, msg.vs)) : 0;
       p.p = [msg.p[0], Math.max(-30, Math.min(200, msg.p[1])), msg.p[2]];
       if (isNum(msg.yaw)) p.yaw = msg.yaw;
       if (isNum(msg.pitch)) p.pitch = Math.max(-1.2, Math.min(1.2, msg.pitch));
@@ -484,7 +493,7 @@ function onMessage(c, raw) {
         if (m.chests.has(msg.i)) return send(c, { t: 'loot', a: 'chestdeny', i: msg.i });
         m.chests.add(msg.i);
         bcast(m, { t: 'loot', a: 'chest', id: c.id, i: msg.i }, c.id);
-      } else if (msg.a === 'drop' && n && ['weapon', 'health', 'shield', 'mats', 'ammo', 'gas'].includes(msg.k) && isVec(msg.p)) {
+      } else if (msg.a === 'drop' && n && ['weapon', 'health', 'shield', 'mats', 'ammo', 'gas', 'jetpack'].includes(msg.k) && isVec(msg.p)) {
         if (Math.hypot(msg.p[0] - p.p[0], msg.p[2] - p.p[2]) > 12) return; // drops land next to you or the chest you opened
         bcast(m, {
           t: 'loot', a: 'drop', id: c.id, n, k: msg.k, p: msg.p,
@@ -591,12 +600,28 @@ function onMessage(c, raw) {
       bcast(m, { t: 'park', id: c.id, i: msg.i, x: msg.x, z: msg.z, yaw: msg.yaw, f: isNum(msg.f) ? Math.max(0, Math.min(1, msg.f)) : undefined, d: msg.d === 1 || msg.d === -1 ? msg.d : 0, s: 0 }, c.id);
       break;
     }
+    case 'cdmg': {
+      // a car's tyre popped, a window broke, or it took damage: the same on every screen
+      const m = matches.get(c.matchId);
+      const p = m && m.players.get(c.id);
+      if (!p || !Number.isInteger(msg.i) || msg.i < 0 || msg.i > 4999 || m.wrecks.has(msg.i) || !['t', 'g', 'b'].includes(msg.k) || !Number.isInteger(msg.n) || msg.n < 0 || msg.n > 5) return;
+      bcast(m, { t: 'cdmg', id: c.id, i: msg.i, k: msg.k, n: msg.n, d: isNum(msg.d) ? Math.max(0, Math.min(400, msg.d)) : 1 }, c.id);
+      break;
+    }
+    case 'prop': {
+      // a tree, lamp post, fence... knocked down
+      const m = matches.get(c.matchId);
+      const p = m && m.players.get(c.id);
+      if (!p || !Number.isInteger(msg.b) || msg.b < 0 || msg.b > 999 || !Number.isInteger(msg.k) || msg.k < 0 || msg.k > 9999) return;
+      bcast(m, { t: 'prop', id: c.id, b: msg.b, k: msg.k }, c.id);
+      break;
+    }
     case 'wreck': {
       const m = matches.get(c.matchId);
       const p = m && m.players.get(c.id);
       if (!p || !Number.isInteger(msg.i) || msg.i < 0 || msg.i > 4999 || m.wrecks.has(msg.i)) return;
       m.wrecks.add(msg.i);
-      for (const q of m.players.values()) if (q.v === msg.i) q.v = -1;
+      for (const q of m.players.values()) { if (q.v === msg.i) q.v = -1; if (q.sv === msg.i) q.sv = -1; }
       bcast(m, { t: 'wreck', id: c.id, i: msg.i }, c.id);
       break;
     }
@@ -697,7 +722,7 @@ function onMessage(c, raw) {
 const server = http.createServer((req, res) => {
   if (req.url === '/health' || req.url === '/') {
     res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, game: 'FighterSoul', online: clients.size, matches: matches.size, queue: Object.values(lines).reduce((n, L) => n + heads(L), 0) }));
+    res.end(JSON.stringify({ ok: true, game: 'FighterSoul', version: VERSION, teams: true, online: clients.size, matches: matches.size, queue: Object.values(lines).reduce((n, L) => n + heads(L), 0) }));
     return;
   }
   res.writeHead(404);
