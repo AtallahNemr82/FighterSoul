@@ -3,21 +3,20 @@
 // and validates every shot so players can't simply send "I killed everyone".
 'use strict';
 
-const http = require('http');
-const { WebSocketServer } = require('ws');
-const WEAPONS = require('./weapons.json');
-const CHARS = require('./characters.json');
+const VERSION = '3.50'; // shown on /health, so you can see which version is really running
 
-const PORT = Number(process.env.PORT || 8080);
-const MIN_PLAYERS = Number(process.env.MIN_PLAYERS || 2);
-const MAX_PLAYERS = Number(process.env.MAX_PLAYERS || 100);
-const COUNTDOWN = Number(process.env.COUNTDOWN || 10); // seconds after MIN_PLAYERS join
-const TICK_HZ = 15;
-const VERSION = '3.40'; // shown on /health, so you can see which version is really running
+//#core-begin  (everything up to #core-end also runs INSIDE the game, for playing without internet: tools/make-core.mjs copies it)
+function createGame(WEAPONS, CHARS, cfg) {
+const FILL = cfg.FILL ?? 20; // battle royale: empty places are filled with bots up to this many fighters (0 = no bots)
+const MIN_PLAYERS = cfg.MIN_PLAYERS ?? (FILL ? 1 : 2);
+const MAX_PLAYERS = cfg.MAX_PLAYERS ?? 100;
+const COUNTDOWN = cfg.COUNTDOWN ?? 15; // seconds after MIN_PLAYERS join
+const MODE_BOTS = cfg.MODE_BOTS ?? true;
+const log = cfg.log || (() => {});
 const BIOMES = ['meadow', 'autumn', 'desert', 'jungle', 'snow', 'dusk', 'rain', 'volcano', 'night', 'neon', 'west', 'city'];
-const SKINS = Object.keys(require('./characters.json')); // every character (incl. Season 2 battle pass ones)
+const SKINS = Object.keys(CHARS); // every character (incl. Season 2 battle pass ones)
 const HEX = /^#[0-9a-fA-F]{6}$/;
-const cleanLook = (l) => (l && HEX.test(l.outfit) && HEX.test(l.glow) && ['core', 'tactical', 'none', 'katana', 'jetpack', 'holo', 'wings', 'drone'].includes(l.pack) ? { outfit: l.outfit, glow: l.glow, pack: l.pack } : undefined);
+const cleanLook = (l) => (l && HEX.test(l.outfit) && HEX.test(l.glow) && ['core', 'tactical', 'none', 'katana', 'jetpack', 'holo', 'wings', 'drone', 'treasure', 'barrel', 'anchor', 'wheel', 'parrot', 'flag'].includes(l.pack) ? { outfit: l.outfit, glow: l.glow, pack: l.pack } : undefined);
 
 let nextId = 1;
 const clients = new Map(); // id -> client
@@ -26,7 +25,7 @@ const matches = new Map();
 // ------------------------------------------------------------------ helpers
 const now = () => Date.now();
 const send = (c, msg) => {
-  if (c && c.ws.readyState === 1) c.ws.send(JSON.stringify(msg));
+  if (c && c.ws && c.ws.readyState === 1) c.ws.send(JSON.stringify(msg));
 };
 const isNum = (v) => typeof v === 'number' && Number.isFinite(v);
 const isVec = (v) => Array.isArray(v) && v.length === 3 && v.every(isNum);
@@ -42,14 +41,33 @@ function pointRayDist(p, o, d) {
 // ------------------------------------------------------------------ matchmaking
 // One waiting line per team size (1 = everyone for themselves). A line holds GROUPS: one player looking for
 // teammates, or friends who made a team together. Groups are never split up; free places are filled with others.
-const lines = { 1: null, 2: null, 3: null, 4: null };
-for (const k of Object.keys(lines)) lines[k] = { size: Number(k), groups: [], at: null };
+/**
+ * The quick modes and Zombie Survival. teams: two sides; total: fighters in all (bots fill up); goal: eliminations to win;
+ * time: seconds; back: seconds until you're back in; lives: how often.
+ */
+const MODES = {
+  tdm: { teams: 2, total: 12, goal: 50, time: 300, back: 3 },
+  gun: { total: 10, time: 420, back: 2.5 },
+  oitc: { total: 8, time: 420, back: 3.5, lives: 5 },
+  surv: { total: 4, coop: true },
+};
+/** Gun Game: every elimination gives you the next one. An elimination with the last one wins. */
+const LADDER = ['rifle', 'smg', 'tactical', 'burst', 'lmg', 'revolver', 'shotgun', 'heavyar', 'silenced', 'dmr', 'autoshot', 'scoped', 'sniper', 'pistol', 'pickaxe'];
+/** Towns where the small modes are played: [seed, biome, x, z] (made with sim/arenas.ts, so the server knows where they are). */
+const ARENAS = [[1000,"west",-250,-250],[1131,"west",-250,-250],[1262,"west",-250,-250],[3931,"city",-250,-250],[4062,"city",-250,-250],[4193,"city",-250,-250],[6862,"desert",-150,-250],[6993,"desert",250,-250],[8816,"snow",-150,50],[8947,"snow",-250,-250],[10770,"meadow",250,-50],[10901,"meadow",-50,250],[12724,"autumn",-150,50],[13701,"jungle",50,150],[14678,"neon",250,-150],[14809,"neon",-150,-150],[16632,"volcano",-250,-250],[17609,"night",-250,-250],[17740,"night",-250,50],[19563,"dusk",-250,-50],[20540,"rain",-250,150]];
+const ARENA_SIZE = 400, ARENA_R = 72;
+
+const lines = { 1: null, 2: null, 3: null, 4: null, tdm: null, gun: null, oitc: null, surv: null };
+for (const k of Object.keys(lines)) lines[k] = MODES[k] ? { key: k, mode: k, size: k === 'surv' ? 4 : 1, groups: [], at: null } : { key: k, mode: 'br', size: Number(k), groups: [], at: null };
 const heads = (L) => L.groups.reduce((n, g) => n + g.ids.length, 0);
-const TEAM_WAIT = Number(process.env.TEAM_WAIT || 40); // seconds: after this, two groups play each other even if teams aren't full
-const neededFor = (L) => (L.size === 1 ? MIN_PLAYERS : Math.max(MIN_PLAYERS, L.size + 1));
+const TEAM_WAIT = cfg.TEAM_WAIT ?? 40; // seconds: after this, two groups play each other even if teams aren't full
+const botsFor = (L) => (L.mode === 'br' ? FILL > 0 : L.mode === 'surv' || MODE_BOTS);
+const neededFor = (L) => (botsFor(L) ? 1 : L.size === 1 ? MIN_PLAYERS : Math.max(MIN_PLAYERS, L.size + 1));
+const maxFor = (L) => (L.mode === 'br' ? MAX_PLAYERS : MODES[L.mode].total);
 
 function lineReady(L) {
   const n = heads(L);
+  if (botsFor(L)) return n >= Math.max(1, L.mode === 'br' ? MIN_PLAYERS : 1);
   if (n >= neededFor(L) && L.groups.length >= 2) return true;
   if (L.size > 1 && L.groups.length >= 2 && n >= MIN_PLAYERS) return now() - Math.min(...L.groups.map((g) => g.since)) >= TEAM_WAIT * 1000;
   return false;
@@ -59,7 +77,7 @@ function broadcastQueue() {
     if (!L.groups.length) continue;
     const n = heads(L), countdown = L.at ? Math.max(0, Math.ceil((L.at - now()) / 1000)) : undefined;
     const soon = !L.at && L.size > 1 && L.groups.length >= 2 ? Math.max(0, Math.ceil(TEAM_WAIT - (now() - Math.min(...L.groups.map((g) => g.since))) / 1000)) : undefined;
-    for (const g of L.groups) for (const id of g.ids) send(clients.get(id), { t: 'queue', size: L.size, count: n, needed: neededFor(L), countdown, soon });
+    for (const g of L.groups) for (const id of g.ids) send(clients.get(id), { t: 'queue', mode: L.mode, size: L.size, count: n, needed: neededFor(L), countdown, soon, bots: botsFor(L) && L.mode !== 'surv' ? 1 : undefined });
   }
 }
 
@@ -67,15 +85,17 @@ function updateQueue() {
   for (const L of Object.values(lines)) {
     for (const g of L.groups) g.ids = g.ids.filter((id) => clients.has(id) && clients.get(id).state === 'queue');
     L.groups = L.groups.filter((g) => g.ids.length);
+    if (L.mode === 'surv') for (const g of [...L.groups]) if (g.party) { L.groups.splice(L.groups.indexOf(g), 1); startMatch([g.ids], 4, 'surv'); } // friends who made a team play together, nobody else joins
     if (!lineReady(L)) { L.at = null; continue; }
     if (!L.at) L.at = now() + COUNTDOWN * 1000;
-    if (heads(L) < MAX_PLAYERS && now() < L.at) continue;
+    if (heads(L) < maxFor(L) && now() < L.at) continue;
     L.at = null;
     const go = [], stay = [];
     let n = 0;
-    for (const g of L.groups) if (n + g.ids.length <= MAX_PLAYERS) { go.push(g); n += g.ids.length; } else stay.push(g);
+    for (const g of L.groups) if (n + g.ids.length <= maxFor(L)) { go.push(g); n += g.ids.length; } else stay.push(g);
     L.groups = stay;
-    startMatch(makeTeams(L.size, go), L.size);
+    if (L.mode === 'surv') startMatch([go.flatMap((g) => g.ids)], 4, 'surv');
+    else startMatch(makeTeams(L.size, go), L.size, L.mode);
   }
 }
 
@@ -96,7 +116,7 @@ function leaveLines(id) { for (const L of Object.values(lines)) for (const g of 
 // ---- teams made by friends: one makes a team and gets a 4-letter code, the others type it in
 const parties = new Map(); // code -> { code, size, ids (the first one is the leader) }
 const LETTERS = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
-const tellParty = (P) => { for (const id of P.ids) send(clients.get(id), { t: 'party', code: P.code, size: P.size, leader: P.ids[0], members: P.ids.map((x) => ({ id: x, name: clients.get(x)?.name || 'Player', skin: clients.get(x)?.skin })) }); };
+const tellParty = (P) => { for (const id of P.ids) send(clients.get(id), { t: 'party', code: P.code, size: P.size, mode: P.mode, leader: P.ids[0], members: P.ids.map((x) => ({ id: x, name: clients.get(x)?.name || 'Player', skin: clients.get(x)?.skin })) }); };
 function leaveParty(c) {
   const P = parties.get(c.party);
   c.party = null;
@@ -106,7 +126,7 @@ function leaveParty(c) {
 }
 function onParty(c, msg) {
   if (!c.name || c.state === 'match') return;
-  const size = [2, 3, 4].includes(msg.size) ? msg.size : 2;
+  const mode = msg.mode === 'surv' ? 'surv' : 'br', size = mode === 'surv' ? 4 : [2, 3, 4].includes(msg.size) ? msg.size : 2;
   if (msg.a === 'leave') { leaveLines(c.id); if (c.state === 'queue') c.state = 'lobby'; leaveParty(c); return; }
   if (msg.a === 'create' || msg.a === 'join') {
     let code = String(msg.code || '').toUpperCase().replace(/[^A-Z]/g, '').slice(0, 4);
@@ -117,11 +137,11 @@ function onParty(c, msg) {
     leaveLines(c.id); c.state = 'lobby'; leaveParty(c);
     if (!P) {
       if (msg.a === 'create') do code = Array.from({ length: 4 }, () => LETTERS[Math.floor(Math.random() * LETTERS.length)]).join(''); while (parties.has(code));
-      parties.set(code, (P = { code, size, ids: [] })); // ("again": the first one back from a match opens the same team again)
+      parties.set(code, (P = { code, size, mode, ids: [] })); // ("again": the first one back from a match opens the same team again)
     }
     P.ids.push(c.id); c.party = P.code;
     // someone joining a team that is already looking for a match goes along with it
-    const g = lines[P.size].groups.find((q) => q.party === P.code);
+    const g = lines[P.mode === 'surv' ? 'surv' : P.size].groups.find((q) => q.party === P.code);
     if (g && g.ids.length) { g.ids.push(c.id); c.state = 'queue'; }
     tellParty(P);
     broadcastQueue();
@@ -133,61 +153,115 @@ function onParty(c, msg) {
     const ids = P.ids.filter((id) => clients.has(id) && clients.get(id).state === 'lobby');
     if (!ids.length) return;
     for (const id of ids) clients.get(id).state = 'queue';
-    lines[P.size].groups.push({ ids, since: now(), party: P.code });
+    lines[P.mode === 'surv' ? 'surv' : P.size].groups.push({ ids, since: now(), party: P.code });
     updateQueue();
     broadcastQueue();
   }
 }
 
-function startMatch(teams, size = 1) {
-  const ids = teams.flat(), teamOf = new Map(teams.flatMap((t, k) => t.map((id, i) => [id, { k, i, n: t.length }])));
+// ---- bots: the server keeps their health like anybody's; the game of the player nearest to each one moves it and aims for it
+const BOT_NAMES = ['Rook', 'Mika', 'Dusty', 'Ziggy', 'Nova Lee', 'Tank', 'Pepper', 'Echo', 'Juno', 'Flint', 'Kiki', 'Moss', 'Raze', 'Biscuit', 'Onyx', 'Sable', 'Tiko', 'Wren', 'Cobalt', 'Domino', 'Fable', 'Gizmo', 'Hazel', 'Indie', 'Jax', 'Koda', 'Lark', 'Maple', 'Nix', 'Otis', 'Pixel P', 'Quill', 'Rusty', 'Sprocket', 'Tango', 'Umbra', 'Vex', 'Waffles', 'Yara', 'Zeph'];
+const BOT_SKINS = SKINS.filter((k) => !k.startsWith('win_'));
+const BOT_GUNS = ['rifle', 'smg', 'tactical', 'shotgun', 'burst', 'dmr', 'lmg', 'revolver', 'silenced'].filter((w) => WEAPONS[w]);
+const pickOf = (l) => l[Math.floor(Math.random() * l.length)];
+const EVERY = { has: (w) => w !== 'minigun', add() {} }; // (a bot's game knows what it carries)
+const humans = (m) => [...m.players.values()].filter((p) => !p.bot && !p.gone && clients.has(p.id));
+/** The connected player closest to a spot; `cur` keeps it unless somebody is clearly closer (so it doesn't flip to and fro). */
+function hostFor(m, at, cur) {
+  let best = null, bd = Infinity;
+  for (const p of humans(m)) {
+    const d = Math.hypot(p.p[0] - at[0], p.p[2] - at[2]) * (p.id === cur ? 0.65 : 1) + (p.alive ? 0 : 40);
+    if (d < bd) { bd = d; best = p.id; }
+  }
+  return best;
+}
+function shareBots(m) {
+  const l = [];
+  for (const p of m.players.values()) if (p.bot) { const h = hostFor(m, p.p, p.host); if (h && h !== p.host) { p.host = h; l.push([p.id, h]); } }
+  if (m.boss) { const h = hostFor(m, m.boss.p, m.boss.host); if (h && h !== m.boss.host) { m.boss.host = h; bcast(m, { t: 'boss', a: 'host', host: h }); } }
+  if (l.length) bcast(m, { t: 'host', l });
+}
+
+function startMatch(teams, size = 1, mode = 'br') {
+  teams = teams.map((t) => [...t]);
+  const M = MODES[mode], real = teams.flat(), info = new Map(real.map((id) => [id, clients.get(id)]));
   const id = 'm' + nextId++;
+  // bots take the empty places
+  let bn = 0;
+  const names = [...BOT_NAMES].sort(() => Math.random() - 0.5), used = new Set(real.map((q) => info.get(q).name));
+  const bot = () => {
+    const bid = id + 'b' + bn, skin = pickOf(BOT_SKINS); let name = names[bn++ % names.length]; while (used.has(name)) name += '2'; used.add(name);
+    info.set(bid, { bot: true, name, skin, weapon: pickOf(BOT_GUNS), skill: +(0.28 + Math.random() * 0.45).toFixed(2) });
+    return bid;
+  };
+  if (M && M.teams) {
+    // two even sides; people who came together stay together when it fits
+    const side = [[], []];
+    for (const t of teams.sort((x, y) => y.length - x.length)) (side[0].length <= side[1].length ? side[0] : side[1]).push(...t);
+    if (MODE_BOTS) for (const q of side) while (q.length < M.total / 2) q.push(bot());
+    teams = side.filter((q) => q.length); size = M.total / 2;
+  } else if (M && !M.coop) { teams = teams.flat().map((q) => [q]); if (MODE_BOTS) while (teams.length < M.total) teams.push([bot()]); size = 1; }
+  else if (!M && FILL) {
+    for (const t of teams) while (t.length < size) t.push(bot());
+    while (teams.length * size < FILL || teams.length < 2) teams.push(Array.from({ length: size }, bot));
+  }
+  const ids = teams.flat(), teamOf = new Map(teams.flatMap((t, k) => t.map((q, i) => [q, { k, i, n: t.length }])));
   const n = ids.length;
-  // half-width in metres, in whole 100 m map blocks: 2 players = 800 m across, 24+ players = 1.8 km (20 x the old area)
-  const mapSize = Math.min(900, 50 * Math.round((4.47 * (80 + n * 5)) / 50));
+  const arena = M ? pickOf(cfg.ARENAS || ARENAS) : null;
+  // half-width in metres, in whole 100 m map blocks: 2 players = 800 m across, 24+ players = 1.8 km (20 x the old area).
+  // With bots a match is smaller, so there is always somebody to fight.
+  const mapSize = M ? ARENA_SIZE : FILL && real.length < 30 ? 400 : Math.min(900, 50 * Math.round((4.47 * (80 + n * 5)) / 50));
   // where people start: a ring that grows with the lobby, so two friends can find each other on a map this big
-  const ring = Math.min(mapSize * 0.7, 42 + 10 * n);
+  const ring = M ? (M.coop ? 5 : ARENA_R * 0.72) : Math.min(mapSize * 0.7, 42 + 10 * n);
   const room = Math.max(0, mapSize - ring - 40);
-  const mid = [(Math.random() * 2 - 1) * room, (Math.random() * 2 - 1) * room];
-  const seed = Math.floor(Math.random() * 1e9);
+  const mid = arena ? [arena[2], arena[3]] : [(Math.random() * 2 - 1) * room, (Math.random() * 2 - 1) * room];
+  const seed = arena ? arena[0] : Math.floor(Math.random() * 1e9);
   const players = new Map();
   const startAngle = Math.random() * Math.PI * 2;
-  ids.forEach((cid, i) => {
-    const c = clients.get(cid);
+  ids.forEach((cid) => {
+    const c = info.get(cid);
     // teams stand round the ring; teammates start side by side
     const T = teamOf.get(cid), a = startAngle + (T.k / teams.length) * Math.PI * 2;
-    const r = n > 12 ? ring * Math.sqrt(0.08 + 0.92 * ((T.k * 0.618034) % 1)) : ring; // big lobbies fill the circle, small ones stand round it
+    const r = n > 12 && !M ? ring * Math.sqrt(0.08 + 0.92 * ((T.k * 0.618034) % 1)) : ring; // big lobbies fill the circle, small ones stand round it
     const off = (T.i - (T.n - 1) / 2) * 3;
     const p = [mid[0] + Math.sin(a) * r + Math.cos(a) * off, 0, mid[1] + Math.cos(a) * r - Math.sin(a) * off];
-    c.state = 'match';
-    c.matchId = id;
+    if (!c.bot) { c.state = 'match'; c.matchId = id; }
+    const C = CHARS[c.skin] || CHARS.kade;
     players.set(cid, {
-      id: cid, team: T.k, name: c.name, skin: c.skin, look: c.look, nameFx: c.nameFx, banner: c.banner, p, yaw: a + Math.PI, pitch: 0, w: c.weapon,
-      hp: (CHARS[c.skin] || CHARS.kade).hp, sh: (CHARS[c.skin] || CHARS.kade).perk === 'shield' ? 100 : 50, alive: true, perk: (CHARS[c.skin] || CHARS.kade).perk, lastHurt: 0, kills: 0, place: 0,
-      allowed: new Set([c.weapon, (CHARS[c.skin] || CHARS.kade).weapon, 'shotgun', 'rifle', 'pistol', 'pickaxe'].filter((w) => WEAPONS[w] && w !== 'minigun' && ['hitscan', 'laser', 'melee'].includes(WEAPONS[w].type)).concat((CHARS[c.skin] || CHARS.kade).perk === 'grenadier' ? ['frag'] : [])), // the minigun comes only with the Juggernaut suit
-      maxHp: (CHARS[c.skin] || CHARS.kade).hp, maxSh: 100, jugg: null, v: -1, sv: -1, ss: 0, vy: 0, vs: 0, carHits: new Map(), lastHeal: 0, lastBlast: 0, lastPhit: 0,
-      armor: (CHARS[c.skin] || CHARS.kade).armor,
+      id: cid, bot: !!c.bot, skill: c.skill, host: null, mul: c.bot ? 0.36 + c.skill * 0.36 : 1, team: T.k, name: c.name, skin: c.skin, look: c.look, nameFx: c.nameFx, banner: c.banner, crown: c.crown, pet: c.pet, p, yaw: a + Math.PI, pitch: 0, w: c.weapon,
+      hp: C.hp, sh: C.perk === 'shield' ? 100 : 50, alive: true, perk: C.perk, lastHurt: 0, kills: 0, deaths: 0, place: 0, lv: 0, lives: M && M.lives ? M.lives : 0,
+      allowed: c.bot ? EVERY : new Set([c.weapon, C.weapon, 'shotgun', 'rifle', 'pistol', 'pickaxe'].filter((w) => WEAPONS[w] && w !== 'minigun' && ['hitscan', 'laser', 'melee'].includes(WEAPONS[w].type)).concat(C.perk === 'grenadier' ? ['frag'] : [])), // the minigun comes only with the Juggernaut suit
+      maxHp: C.hp, maxSh: 100, jugg: null, v: -1, sv: -1, ss: 0, vy: 0, vs: 0, carHits: new Map(), lastHeal: 0, lastBlast: 0, lastPhit: 0,
+      armor: C.armor,
       shots: [], lastBuild: 0, hist: [{ t: now(), p }],
+      cx: c.bot ? { id: cid, matchId: id, state: 'match', bot: true } : null,
     });
   });
   const m = {
-    id, seed, mapSize, biome: BIOMES[Math.floor(Math.random() * BIOMES.length)],
-    size, players, started: now(), over: false,
+    id, seed, mapSize, mode, M, arena: arena ? { x: mid[0], z: mid[1], r: ARENA_R } : null, biome: arena ? arena[1] : BIOMES[Math.floor(Math.random() * BIOMES.length)],
+    size, players, started: now(), over: false, left: M && M.time ? M.time : 0, score: [0, 0], shareT: 0, secT: 0,
     taken: new Set(), chests: new Set(), vaults: new Set(), racks: new Set(), wrecks: new Set(), // loot is shared: each item / chest / suit once
-    storm: { cx: mid[0] + (Math.random() - 0.5) * ring * 0.8, cz: mid[1] + (Math.random() - 0.5) * ring * 0.8, r: mapSize * 1.5, fromR: 0, toR: 0, state: 'wait', t: 45 + Math.round(mapSize * 0.05), dur: 20, phase: 0, tick: 1 },
+    boss: null, bossT: mode === 'br' && cfg.BOSS !== false ? (cfg.BOSS_T ?? 75 + Math.random() * 45) : 0,
+    wave: 0, rest: 14, left0: new Map(),
+    storm: arena
+      ? { cx: mid[0], cz: mid[1], r: ARENA_R, fromR: ARENA_R, toR: ARENA_R, state: 'arena', t: 9999, dur: 20, phase: 4, tick: 1 }
+      : { cx: mid[0] + (Math.random() - 0.5) * ring * 0.8, cz: mid[1] + (Math.random() - 0.5) * ring * 0.8, r: mapSize * 1.5, fromR: 0, toR: 0, state: 'wait', t: 45 + Math.round(mapSize * 0.05), dur: 20, phase: 0, tick: 1 },
   };
   matches.set(id, m);
+  for (const p of players.values()) if (p.bot) p.host = hostFor(m, p.p, null);
+  if (mode === 'gun' || mode === 'oitc') for (const p of players.values()) if (!p.bot) p.allowed = new Set([mode === 'gun' ? LADDER[0] : 'pistol', 'pickaxe']);
   const startMsg = {
-    t: 'start', matchId: id, seed, biome: m.biome, mapSize, structures: 0, size,
-    players: [...players.values()].map((p) => ({ id: p.id, team: p.team, name: p.name, skin: p.skin, look: p.look, nameFx: p.nameFx, banner: p.banner, spawn: p.p })),
+    t: 'start', matchId: id, seed, biome: m.biome, mapSize, structures: 0, size, mode, arena: m.arena || undefined, goal: M ? (mode === 'gun' ? LADDER.length : M.goal) : undefined, ladder: mode === 'gun' ? LADDER : undefined, lives: M ? M.lives : undefined, bots: bn,
+    players: [...players.values()].map((p) => ({ id: p.id, team: p.team, name: p.name, skin: p.skin, look: p.look, nameFx: p.nameFx, banner: p.banner, crown: p.crown, pet: p.pet, bot: p.bot || undefined, skill: p.skill, host: p.host || undefined, spawn: p.p, w: p.bot ? p.w : undefined })),
   };
-  for (const cid of ids) send(clients.get(cid), startMsg);
-  console.log(`[match ${id}] started with ${n} players${size > 1 ? ` in ${teams.length} teams of up to ${size}` : ''}`);
+  for (const cid of real) send(clients.get(cid), startMsg);
+  log(`[match ${id}] ${mode} started with ${real.length} players and ${bn} bots${size > 1 ? ` in ${teams.length} teams of up to ${size}` : ''}`);
 }
 
 // ------------------------------------------------------------------ match logic
 function bcast(m, msg, exceptId) {
-  for (const p of m.players.values()) if (p.id !== exceptId) send(clients.get(p.id), msg);
+  const not = exceptId ? (m.players.get(exceptId) || {}).host || exceptId : null; // (what a bot does comes from its host's game, which has already shown it)
+  for (const p of m.players.values()) if (!p.bot && p.id !== not) send(clients.get(p.id), msg);
 }
 
 function aliveCount(m) {
@@ -207,11 +281,132 @@ function killPlayer(m, victim, killer, why) {
   victim.diedAt = now();
   victim.hp = 0;
   victim.v = -1; victim.sv = -1; // out of the car they were in
+  victim.deaths++;
+  if (m.M) return killedInMode(m, victim, killer, why);
   if (m.size === 1) victim.place = aliveCount(m) + 1;
   else { const left = aliveTeams(m); if (!left.has(victim.team)) for (const p of m.players.values()) if (p.team === victim.team) p.place = left.size + 1; } // (a team's place is settled when its last player is out)
   if (killer && killer !== victim) killer.kills++;
   bcast(m, { t: 'kill', victim: victim.id, killer: killer ? killer.id : null, kills: killer ? killer.kills : 0, why });
   checkEnd(m);
+}
+
+/** Quick modes and survival: points, the next gun, lives, and coming back. */
+function killedInMode(m, victim, killer, why) {
+  const by = killer && killer !== victim ? killer : null;
+  if (by) by.kills++;
+  bcast(m, { t: 'kill', victim: victim.id, killer: killer ? killer.id : null, kills: killer ? killer.kills : 0, why });
+  if (m.mode === 'surv') {
+    if (!humans(m).some((p) => p.alive)) finish(m, null);
+    return;
+  }
+  if (by && m.mode === 'tdm') { m.score[by.team]++; if (m.score[by.team] >= m.M.goal) { tellScore(m); return finish(m, by.team); } }
+  if (by && m.mode === 'gun') {
+    if (by.w === 'pickaxe' && by.lv < LADDER.length - 1 && victim.lv > 0) { victim.lv--; } // a pickaxe takes one step from them
+    by.lv++;
+    if (by.lv >= LADDER.length) { tellScore(m); return finish(m, by.team); }
+    arm(m, by);
+  }
+  if (by && m.mode === 'oitc') bcast(m, { t: 'arm', id: by.id, w: 'pistol', add: 1 });
+  if (m.M.lives) {
+    victim.lives--;
+    if (victim.lives <= 0) {
+      victim.out = true;
+      const left = [...m.players.values()].filter((p) => !p.out && !p.gone);
+      victim.place = left.length + 1;
+      tellScore(m);
+      if (left.length <= 1) finish(m, left[0] ? left[0].team : null);
+      return;
+    }
+  }
+  victim.back = now() + m.M.back * 1000;
+  tellScore(m);
+}
+function arm(m, p) {
+  const w = m.mode === 'gun' ? LADDER[p.lv] : 'pistol';
+  p.w = w;
+  if (!p.bot) p.allowed = new Set([w, 'pickaxe']);
+  bcast(m, { t: 'arm', id: p.id, w, lv: p.lv, ammo: m.mode === 'oitc' ? 1 : undefined });
+}
+function tellScore(m) {
+  bcast(m, { t: 'score', left: Math.max(0, Math.ceil(m.left)), team: m.mode === 'tdm' ? m.score : undefined, l: [...m.players.values()].filter((p) => !p.gone).map((p) => [p.id, p.kills, m.mode === 'gun' ? p.lv : p.lives, p.deaths]) });
+}
+/** Back on your feet, as far from the enemy as the arena allows. */
+function comeBack(m, p) {
+  let best = null, bs = -1;
+  for (let i = 0; i < 14; i++) {
+    const a = Math.random() * Math.PI * 2, r = m.mode === 'surv' ? 3 + Math.random() * 8 : m.arena.r * (0.25 + Math.random() * 0.55), at = [m.arena.x + Math.sin(a) * r, 0, m.arena.z + Math.cos(a) * r];
+    let q = 999; for (const o of m.players.values()) if (o.alive && o !== p && !friends(m, o, p)) q = Math.min(q, Math.hypot(o.p[0] - at[0], o.p[2] - at[2]));
+    if (q > bs) { bs = q; best = at; }
+  }
+  p.alive = true; p.back = 0; p.turn = 0; p.hp = p.maxHp; p.sh = p.perk === 'shield' ? 100 : 50; p.p = best; p.hist = [{ t: now(), p: best }]; p.lastHurt = now(); p.safe = now() + 1500; p.warp = now() + 2500;
+  if (p.bot) p.host = hostFor(m, best, null) || p.host;
+  bcast(m, { t: 'spawn', id: p.id, p: best, hp: p.hp, sh: p.sh, host: p.host || undefined });
+  if (m.mode === 'gun' || m.mode === 'oitc') arm(m, p);
+}
+/** A quick mode or a survival run is over. `team`: who won (null: nobody; survival never has a winner, only a wave reached). */
+function finish(m, team) {
+  if (m.over) return;
+  m.over = true;
+  const l = [...m.players.values()].filter((p) => !p.gone);
+  const worth = (p) => (p.team === team ? 1e6 : 0) + (m.mode === 'gun' ? p.lv * 1e3 : m.mode === 'oitc' ? Math.max(0, p.lives) * 1e3 : 0) + p.kills * 10 - p.deaths * 0.01;
+  l.sort((a, b) => worth(b) - worth(a)).forEach((p, i) => { p.place = m.mode === 'tdm' ? (p.team === team ? 1 : 2) : m.mode === 'surv' ? 1 : i + 1; });
+  const top = l[0] || null;
+  bcast(m, { t: 'end', mode: m.mode, wave: m.mode === 'surv' ? m.wave : undefined, winner: team !== null && top ? top.id : null, team, score: m.mode === 'tdm' ? m.score : undefined, standings: l.map((p) => ({ id: p.id, team: p.team, name: p.name, kills: p.kills, deaths: p.deaths, lv: p.lv, place: p.place, bot: p.bot || undefined })) });
+  log(`[match ${m.id}] ${m.mode} ended`);
+  closeMatch(m);
+}
+function closeMatch(m) {
+  setTimeout(() => {
+    for (const p of m.players.values()) { const c = clients.get(p.id); if (c && c.matchId === m.id) { c.state = 'lobby'; c.matchId = null; } }
+    matches.delete(m.id);
+  }, 5000);
+}
+
+// ---- Zombie Survival: every player's game runs a share of the wave and says how many of its zombies are left
+function startWave(m) {
+  m.wave++; m.rest = 0;
+  const H = humans(m), k = H.length, n = m.wave, boss = n % 5 === 0;
+  const total = Math.min(70, Math.round((5 + n * 3.2) * (0.62 + 0.38 * k) * (boss ? 0.6 : 1)));
+  const quota = {}; m.left0 = new Map();
+  H.forEach((p, i) => { const q = Math.floor(total / k) + (i < total % k ? 1 : 0); quota[p.id] = q; m.left0.set(p.id, q); });
+  m.waveAt = now();
+  bcast(m, { t: 'wave', n, quota, total, hp: +(0.8 + n * 0.11).toFixed(2), fast: +Math.min(0.95, 0.25 + n * 0.06).toFixed(2) });
+  if (boss) spawnBoss(m, [m.arena.x, 0, m.arena.z], 1100 + 900 * k + 500 * (n / 5 - 1) * (0.6 + 0.4 * k));
+}
+function tickSurvival(m, dt) {
+  if (m.rest > 0) {
+    m.rest -= dt;
+    if (m.rest <= 0) startWave(m);
+    return;
+  }
+  // a player who left: the others finish their share
+  for (const [id, q] of m.left0) if (!clients.has(id) || (m.players.get(id) || {}).gone) {
+    m.left0.delete(id);
+    const H = humans(m);
+    if (q > 0 && H.length) { const o = H[Math.floor(Math.random() * H.length)]; m.left0.set(o.id, (m.left0.get(o.id) || 0) + q); send(clients.get(o.id), { t: 'waveadd', n: q }); }
+  }
+  let left = 0; for (const q of m.left0.values()) left += q;
+  if (left > 0 || m.boss || now() - m.waveAt < 2500) return;
+  // cleared: a breather, and everybody who was down is back
+  m.rest = 22;
+  bcast(m, { t: 'rest', n: m.wave, s: 22 });
+  for (const p of m.players.values()) if (!p.alive && !p.gone) comeBack(m, p);
+}
+
+// ---- the giant bosses: the server keeps the health; the nearest player's game moves it, everybody's game works out what hits THEM
+const BOSS_OF = { desert: 'scorpion', west: 'scorpion', jungle: 'scorpion', city: 'mech', neon: 'mech', rain: 'mech', night: 'mech', snow: 'frost', volcano: 'magma', meadow: 'golem', autumn: 'golem', dusk: 'golem' };
+function spawnBoss(m, at, hp) {
+  const kind = BOSS_OF[m.biome] || 'golem';
+  m.boss = { kind, hp, max: hp, p: at, yaw: 0, host: hostFor(m, at, null), told: 0, since: now() };
+  bcast(m, { t: 'boss', a: 'spawn', kind, p: at, hp, host: m.boss.host });
+}
+function hurtBoss(m, dmg, by) {
+  const B = m.boss;
+  if (!B || m.over) return;
+  B.hp -= dmg; if (by) by.bossDmg = (by.bossDmg || 0) + dmg;
+  if (B.hp > 0) { if (now() - B.told > 120) { B.told = now(); bcast(m, { t: 'boss', a: 'hp', hp: Math.round(B.hp) }); } return; }
+  m.boss = null; m.bossDead = { p: B.p, t: now() };
+  bcast(m, { t: 'boss', a: 'dead', by: by ? by.id : null, host: B.host, p: B.p });
 }
 
 function checkEnd(m) {
@@ -221,27 +416,22 @@ function checkEnd(m) {
     m.over = true;
     const winner = alive[0] || null;
     if (winner) for (const p of m.players.values()) if (p.team === winner.team) p.place = 1;
-    const standings = [...m.players.values()].map((p) => ({ id: p.id, team: p.team, name: p.name, kills: p.kills, place: p.place }));
+    const standings = [...m.players.values()].map((p) => ({ id: p.id, team: p.team, name: p.name, kills: p.kills, place: p.place, bot: p.bot || undefined }));
     bcast(m, { t: 'end', winner: winner ? winner.id : null, team: winner ? winner.team : null, standings });
-    console.log(`[match ${m.id}] ended, winner ${winner ? winner.name : 'none'}`);
-    setTimeout(() => {
-      for (const p of m.players.values()) {
-        const c = clients.get(p.id);
-        if (c && c.matchId === m.id) { c.state = 'lobby'; c.matchId = null; }
-      }
-      matches.delete(m.id);
-    }, 5000);
+    log(`[match ${m.id}] ended, winner ${winner ? winner.name : 'none'}`);
+    closeMatch(m);
   }
 }
 
 function applyDamage(m, target, dmg, by, why) {
-  if (target.turn) return; // bitten: already lost
+  if (target.turn || !target.alive || m.over) return; // bitten: already lost
+  if (target.safe > now() && by) return; // (just came back)
   dmg = Math.max(1, Math.round(dmg * (1 - (target.armor || 0) / 100)));
   target.lastHurt = now();
   const fromShield = Math.min(target.sh, dmg);
   target.sh -= fromShield;
   target.hp -= dmg - fromShield;
-  bcast(m, { t: 'hit', target: target.id, by: by ? by.id : null, hp: Math.max(0, Math.round(target.hp)), sh: Math.round(target.sh), dmg, z: why === 'claw' ? 1 : undefined });
+  bcast(m, { t: 'hit', target: target.id, by: by ? by.id : null, hp: Math.max(0, Math.round(target.hp)), sh: Math.round(target.sh), dmg, z: why === 'claw' ? 1 : why === 'boss' ? 2 : undefined });
   if (target.hp <= 0) killPlayer(m, target, by, by ? undefined : why || 'self');
 }
 
@@ -305,7 +495,7 @@ function onShot(c, m, msg) {
     const head = !!h.head && bestHead < 0.9 + w.spread * along;
     const falloff = along > w.range * 0.6 ? 0.75 : 1;
     const sharp = (CHARS[me.skin] || {}).perk === 'sharp' ? 1.25 : 1;
-    let dmg = Math.round(w.damage * (head ? w.headMult * sharp : 1) * falloff);
+    let dmg = m.mode === 'oitc' ? 999 : Math.round(w.damage * (head ? w.headMult * sharp : 1) * falloff * me.mul);
     if (target.jugg) dmg = juggAbsorb(m, target, h.z, dmg);
     if (dmg > 0) dmgBy.set(target, (dmgBy.get(target) || 0) + dmg);
   }
@@ -314,9 +504,26 @@ function onShot(c, m, msg) {
 
 function tickMatch(m, dt) {
   if (m.over) return;
+  if (!humans(m).length) { m.over = true; log(`[match ${m.id}] everybody left`); matches.delete(m.id); return; }
+  m.shareT -= dt;
+  if (m.shareT <= 0) { m.shareT = 1.5; shareBots(m); }
+  if (m.bossT > 0 && !m.over) { m.bossT -= dt; if (m.bossT <= 0) { const a = Math.random() * 6.28, r = Math.min(m.storm.r * 0.3, 90); spawnBoss(m, [m.storm.cx + Math.sin(a) * r, 0, m.storm.cz + Math.cos(a) * r], 1500 + 55 * m.players.size); } }
+  // it doesn't stay for the finish: the last circle is for people
+  if (m.boss && m.mode === 'br' && (now() - m.boss.since > 150e3 || (m.storm.state !== 'wait' && m.storm.r < 45))) { m.boss = null; bcast(m, { t: 'boss', a: 'leave' }); }
+  if (m.mode === 'surv') { tickSurvival(m, dt); if (m.over) return; }
+  else if (m.M) {
+    m.left -= dt; m.secT -= dt;
+    for (const p of m.players.values()) if (!p.alive && p.back && !p.gone && now() >= p.back) comeBack(m, p);
+    if (m.secT <= 0) { m.secT = 1; tellScore(m); }
+    if (m.left <= 0) {
+      if (m.mode === 'tdm') return finish(m, m.score[0] === m.score[1] ? null : m.score[0] > m.score[1] ? 0 : 1);
+      const l = [...m.players.values()].filter((p) => !p.gone).sort((a, b) => (m.mode === 'gun' ? b.lv - a.lv : b.lives - a.lives) || b.kills - a.kills);
+      return finish(m, l[0] ? l[0].team : null);
+    }
+  }
   const s = m.storm;
   s.t -= dt;
-  if ((s.state === 'wait' || s.state === 'hold') && s.t <= 0) {
+  if (s.state === 'arena') s.t = 9999; else if ((s.state === 'wait' || s.state === 'hold') && s.t <= 0) {
     // the wall never moves faster than ~5 m/s (slower than a sprint), so big circles take longer to close
     s.state = 'shrink'; s.fromR = s.r; s.toR = Math.max(6, s.r * 0.55); s.dur = Math.min(150, Math.max(20, (s.fromR - s.toR) / 5)); s.t = s.dur; s.phase++;
     if (s.phase > 1) { s.cx += (Math.random() - 0.5) * s.r * 0.3; s.cz += (Math.random() - 0.5) * s.r * 0.3; }
@@ -348,7 +555,7 @@ function tickMatch(m, dt) {
   // who gets to hear about whom: people near you 15 times a second, everybody else about once a second (with 100
   // players on a map almost 2 km wide, sending everyone everything would be 10,000 positions per tick)
   m.tick = (m.tick || 0) + 1;
-  const pack = (p) => ({ id: p.id, p: p.p, yaw: p.yaw, pitch: p.pitch, w: p.w, c: p.c || 0, hp: Math.max(0, Math.round(p.hp)), sh: Math.round(p.sh), alive: p.alive, v: p.v ?? -1, vy: p.vy || 0, vf: p.vf, vq: p.vq, r: p.r || 0, vs: p.vs || 0, sv: p.sv >= 0 ? p.sv : undefined, ss: p.sv >= 0 ? p.ss : undefined, vb: p.vb || undefined, gl: p.gl || undefined, jt: p.jt || undefined });
+  const pack = (p) => ({ id: p.id, p: p.p, yaw: p.yaw, pitch: p.pitch, w: p.w, c: p.c || 0, hp: Math.max(0, Math.round(p.hp)), sh: Math.round(p.sh), alive: p.alive, v: p.v ?? -1, vy: p.vy || 0, vf: p.vf, vq: p.vq, r: p.r || 0, vs: p.vs || 0, sv: p.sv >= 0 ? p.sv : undefined, ss: p.sv >= 0 ? p.ss : undefined, vb: p.vb || undefined, em: p.em || undefined, gl: p.gl || undefined, em: p.em || undefined, jt: p.jt || undefined });
   const all = [...m.players.values()].map((p) => ({ p, json: JSON.stringify(pack(p)) }));
   const tail = JSON.stringify({ storm: [+s.cx.toFixed(2), +s.cz.toFixed(2), +s.r.toFixed(2), s.phase, s.state], stormT: Math.max(0, +s.t.toFixed(1)) }).slice(1);
   all.forEach((me, i) => {
@@ -365,10 +572,14 @@ function leaveMatch(c) {
   const m = matches.get(c.matchId);
   if (!m) return;
   const p = m.players.get(c.id);
-  if (p && p.alive) {
+  if (!p || p.gone) return;
+  p.gone = true;
+  if (m.M) { p.alive = false; p.back = 0; bcast(m, { t: 'leave', id: c.id }, c.id); if (humans(m).length && m.mode === 'surv' && !humans(m).some((q) => q.alive)) finish(m, null); if (m.mode === 'oitc') { const l = [...m.players.values()].filter((q) => !q.out && !q.gone); if (l.length <= 1) finish(m, l[0] ? l[0].team : null); } shareBots(m); return; }
+  if (p.alive) {
     bcast(m, { t: 'leave', id: c.id }, c.id);
     killPlayer(m, p, null, 'left');
   }
+  shareBots(m);
 }
 
 // ------------------------------------------------------------------ messages
@@ -376,10 +587,16 @@ function onMessage(c, raw) {
   // simple flood protection
   const t = now();
   if (t - c.windowStart > 1000) { c.windowStart = t; c.count = 0; }
-  if (++c.count > 80) return;
+  if (++c.count > 260) return; // (your own moves, and those of the bots your game runs)
   let msg;
   try { msg = JSON.parse(raw); } catch { return; }
   if (!msg || typeof msg.t !== 'string') return;
+  if (msg.as) {
+    // something a bot does: only its host's game may say so
+    const m = matches.get(c.matchId), b = m && m.players.get(msg.as);
+    if (!b || !b.bot || b.host !== c.id || !['shot', 'proj', 'blast', 'phit', 'loot', 'heal', 'build', 'fall', 'bdmg', 'door'].includes(msg.t)) return;
+    c = b.cx;
+  }
 
   switch (msg.t) {
     case 'hello':
@@ -387,17 +604,19 @@ function onMessage(c, raw) {
       c.skin = SKINS.includes(msg.skin) ? msg.skin : 'kade';
       c.weapon = WEAPONS[msg.weapon] && msg.weapon !== 'minigun' ? msg.weapon : 'pistol';
       c.look = cleanLook(msg.look);
-      c.nameFx = /^name_[a-z]{2,16}$/.test(msg.nameFx) ? msg.nameFx : undefined;
-      c.banner = /^banner_[a-z]{2,16}$/.test(msg.banner) ? msg.banner : undefined;
-      send(c, { t: 'welcome', id: c.id, online: clients.size, teams: true });
+      c.nameFx = /^name_[a-z0-9_]{2,24}$/.test(msg.nameFx) ? msg.nameFx : undefined;
+      c.crown = Number.isInteger(msg.crown) && msg.crown > 0 ? Math.min(999, msg.crown) : undefined; // wearing the Victory Crown: wins in a row
+      c.pet = /^pet_[a-z0-9_]{2,24}$/.test(msg.pet) ? msg.pet : undefined;
+      c.banner = /^banner_[a-z0-9_]{2,24}$/.test(msg.banner) ? msg.banner : undefined;
+      send(c, { t: 'welcome', id: c.id, online: clients.size, teams: true, modes: true });
       break;
     case 'queue':
       // solo, or one player looking for teammates (`size` 2, 3 or 4)
       if (c.state === 'lobby' && c.name) {
-        const size = [1, 2, 3, 4].includes(msg.size) ? msg.size : 1;
+        const size = [1, 2, 3, 4].includes(msg.size) ? msg.size : 1, key = MODES[msg.mode] ? msg.mode : size;
         leaveParty(c);
         c.state = 'queue';
-        lines[size].groups.push({ ids: [c.id], since: now() });
+        lines[key].groups.push({ ids: [c.id], since: now() });
         updateQueue();
       }
       broadcastQueue();
@@ -430,7 +649,8 @@ function onMessage(c, raw) {
         inCar = false; // wrecked, or two players got in at the same moment: the first one drives
         send(c, { t: 'cardeny', i: msg.v });
       }
-      if (moved / dtS > (inCar || p.v >= 0 || seat || wasSeat ? 46 : 26) && moved > 2) return; // on foot: sprinting ~10, grappler / zipline ~20 m/s
+      if (p.warp > t && Math.hypot(msg.p[0] - p.p[0], msg.p[2] - p.p[2]) < 40) p.warp = 0; // (stepping out of a wall where they came back)
+      else if (moved / dtS > (inCar || p.v >= 0 || seat || wasSeat ? 46 : 26) && moved > 2) return; // on foot: sprinting ~10, grappler / zipline ~20 m/s
       p.v = inCar ? msg.v : -1;
       p.sv = seat ? msg.sv : -1; p.ss = seat ? msg.ss : 0;
       p.vb = inCar && Number.isInteger(msg.vb) ? msg.vb & 3 : 0; // turbo, drifting
@@ -438,6 +658,7 @@ function onMessage(c, raw) {
       p.vf = inCar && isNum(msg.vf) ? Math.max(0, Math.min(1, msg.vf)) : undefined; // gas left
       p.vq = inCar && Array.isArray(msg.vq) && msg.vq.length === 3 && msg.vq.every(isNum) ? msg.vq.map((q) => Math.max(-3.2, Math.min(3.2, q))) : undefined; // pitch, lean, wheelie
       p.gl = !inCar && !seat && Number.isInteger(msg.gl) && msg.gl > 0 && msg.gl < 100 ? msg.gl : 0; // which glider is open (the game knows them by number)
+      p.em = typeof msg.em === 'string' && /^emote_[a-z0-9_]{2,20}$/.test(msg.em) ? msg.em : undefined;
       p.jt = msg.jt === 1 || msg.jt === 2 ? msg.jt : 0; // jet pack: worn, burning
       p.r = msg.r ? 1 : 0; // knocked down
       if (inCar) { p.lastV = msg.v; p.lastVT = t; }
@@ -450,6 +671,60 @@ function onMessage(c, raw) {
       p.hist.push({ t, p: p.p });
       while (p.hist.length && t - p.hist[0].t > 1000) p.hist.shift();
       if (!p.hist.length) p.hist.push({ t, p: p.p });
+      break;
+    }
+    case 'bots': {
+      // where the bots you run are
+      const m = matches.get(c.matchId);
+      if (!m || !Array.isArray(msg.l)) return;
+      for (const q of msg.l.slice(0, 40)) {
+        const p = Array.isArray(q) && m.players.get(q[0]);
+        if (!p || !p.bot || p.host !== c.id || !p.alive || ![q[1], q[2], q[3], q[4], q[5]].every(isNum)) continue;
+        p.p = [q[1], Math.max(-30, Math.min(200, q[2])), q[3]]; p.yaw = q[4]; p.pitch = Math.max(-1.2, Math.min(1.2, q[5]));
+        if (WEAPONS[q[6]]) p.w = q[6];
+        p.c = q[7] ? 1 : 0;
+        p.hist.push({ t, p: p.p }); while (p.hist.length > 1 && t - p.hist[0].t > 1000) p.hist.shift();
+      }
+      break;
+    }
+    case 'bfight': {
+      // two bots met far from anybody: one of them lost
+      const m = matches.get(c.matchId), a = m && m.players.get(msg.a), b = m && m.players.get(msg.b);
+      if (!a || !b || a === b || !a.bot || !b.bot || a.host !== c.id || b.host !== c.id || !a.alive || !b.alive || m.M || friends(m, a, b) || Math.hypot(a.p[0] - b.p[0], a.p[2] - b.p[2]) > 90) return;
+      if (humans(m).some((p) => p.alive && Math.hypot(p.p[0] - b.p[0], p.p[2] - b.p[2]) < 70)) return;
+      killPlayer(m, b, a);
+      break;
+    }
+    case 'left': {
+      // survival: how much of your share of the wave is still coming
+      const m = matches.get(c.matchId);
+      if (m && m.mode === 'surv' && msg.n === m.wave && m.left0.has(c.id) && Number.isInteger(msg.left)) m.left0.set(c.id, Math.max(0, Math.min(200, msg.left)));
+      break;
+    }
+    case 'buy': {
+      const m = matches.get(c.matchId), p = m && m.players.get(c.id);
+      if (p && m.mode === 'surv' && WEAPONS[msg.w] && msg.w !== 'minigun') p.allowed.add(msg.w);
+      break;
+    }
+    case 'bs': {
+      const m = matches.get(c.matchId);
+      if (!m || !m.boss || m.boss.host !== c.id || !isVec(msg.p) || !isNum(msg.yaw)) return;
+      m.boss.p = msg.p;
+      bcast(m, { t: 'bs', p: msg.p, yaw: msg.yaw, a: String(msg.a || '').slice(0, 10), k: isNum(msg.k) ? msg.k : 0, at: isVec(msg.at) ? msg.at : undefined }, c.id);
+      break;
+    }
+    case 'bhit': {
+      const m = matches.get(c.matchId), p = m && m.players.get(c.id);
+      if (!m || !m.boss || !p || !p.alive || !isNum(msg.dmg) || Math.hypot(p.p[0] - m.boss.p[0], p.p[2] - m.boss.p[2]) > 260) return;
+      hurtBoss(m, Math.max(0, Math.min(400, msg.dmg)), p);
+      break;
+    }
+    case 'bdmg': {
+      // hit by the boss: your own game saw it land on you
+      const m = matches.get(c.matchId), p = m && m.players.get(c.id);
+      if (!p || !p.alive || !(m.boss || (m.bossDead && t - m.bossDead.t < 3000)) || !isNum(msg.d) || t - (p.lastBoss || 0) < 250) return;
+      p.lastBoss = t;
+      applyDamage(m, p, Math.max(1, Math.min(90, msg.d)), null, 'boss');
       break;
     }
     case 'shot': {
@@ -494,7 +769,7 @@ function onMessage(c, raw) {
         m.chests.add(msg.i);
         bcast(m, { t: 'loot', a: 'chest', id: c.id, i: msg.i }, c.id);
       } else if (msg.a === 'drop' && n && ['weapon', 'health', 'shield', 'mats', 'ammo', 'gas', 'jetpack'].includes(msg.k) && isVec(msg.p)) {
-        if (Math.hypot(msg.p[0] - p.p[0], msg.p[2] - p.p[2]) > 12) return; // drops land next to you or the chest you opened
+        if (Math.hypot(msg.p[0] - p.p[0], msg.p[2] - p.p[2]) > 12 && !(m.bossDead && t - m.bossDead.t < 8000 && Math.hypot(msg.p[0] - m.bossDead.p[0], msg.p[2] - m.bossDead.p[2]) < 25)) return; // drops land next to you or the chest you opened
         bcast(m, {
           t: 'loot', a: 'drop', id: c.id, n, k: msg.k, p: msg.p,
           w: typeof msg.w === 'string' && WEAPONS[msg.w] ? msg.w : undefined,
@@ -539,7 +814,7 @@ function onMessage(c, raw) {
         if (!target || !target.alive || friends(m, me, target)) continue;
         const d = Math.hypot(target.p[0] - msg.p[0], target.p[1] + 1 - msg.p[1], target.p[2] - msg.p[2]);
         if (d > R + 1.5) continue; // a little slack for movement
-        let dmg = Math.round(w.damage * (1 - 0.6 * Math.min(1, d / R)) * (target === me ? 0.5 : 1));
+        let dmg = Math.round(w.damage * (1 - 0.6 * Math.min(1, d / R)) * (target === me ? 0.5 : 1) * me.mul);
         if (target.jugg && target !== me) dmg = msg.w === 'rocket' ? (target.maxHp + target.maxSh) / 2 : dmg * 0.3; // two rockets kill a juggernaut
         if (target.perk === 'iron') dmg *= 0.5; // takes half damage from explosions
         if (dmg > 0) applyDamage(m, target, dmg, target === me ? null : me);
@@ -557,7 +832,7 @@ function onMessage(c, raw) {
       if (Math.hypot(target.p[0] - me.p[0], target.p[2] - me.p[2]) > (w.range || 80) + 5) return;
       me.lastPhit = t;
       const sharp = (CHARS[me.skin] || {}).perk === 'sharp' ? 1.25 : 1;
-      let dmg = Math.round(w.damage * (msg.head ? (w.headMult || 1) * sharp : 1));
+      let dmg = Math.round(w.damage * (msg.head ? (w.headMult || 1) * sharp : 1) * me.mul);
       if (target.jugg) dmg = juggAbsorb(m, target, msg.z, dmg);
       if (dmg > 0) applyDamage(m, target, dmg, me);
       break;
@@ -576,7 +851,7 @@ function onMessage(c, raw) {
         // thrown along the car's path and off to the side they were on
         const s = Math.min(32, Math.abs(msg.s)), rx = target.p[0] - me.p[0], rz = target.p[2] - me.p[2], rl = Math.hypot(rx, rz) || 1;
         const sg = me.vs < 0 ? -1 : 1;
-        send(clients.get(target.id), { t: 'bump', dx: (rx / rl) * 0.6 + Math.sin(me.vy) * 0.5 * sg, dz: (rz / rl) * 0.6 + Math.cos(me.vy) * 0.5 * sg, s });
+        send(clients.get(target.bot ? target.host : target.id), { t: 'bump', id: target.bot ? target.id : undefined, dx: (rx / rl) * 0.6 + Math.sin(me.vy) * 0.5 * sg, dz: (rz / rl) * 0.6 + Math.cos(me.vy) * 0.5 * sg, s });
         applyDamage(m, target, dmg, me);
       }
       break;
@@ -652,7 +927,7 @@ function onMessage(c, raw) {
       const me = m && m.players.get(c.id);
       if (!me || !Array.isArray(msg.l) || t - (me.lastZ || 0) < 60) return;
       me.lastZ = t;
-      const l = msg.l.slice(0, 8).filter((z) => Array.isArray(z) && typeof z[0] === 'string' && z[0].startsWith(c.id + '~') && z[0].length < 24 && [z[1], z[2], z[3], z[4]].every(isNum) && ['roam', 'chase', 'swipe', 'grab', 'stun', 'dead'].includes(z[5]) && Math.hypot(z[1] - me.p[0], z[3] - me.p[2]) < 160)
+      const l = msg.l.slice(0, m.mode === 'surv' ? 26 : 8).filter((z) => Array.isArray(z) && typeof z[0] === 'string' && z[0].startsWith(c.id + '~') && z[0].length < 24 && [z[1], z[2], z[3], z[4]].every(isNum) && ['roam', 'chase', 'swipe', 'grab', 'stun', 'dead'].includes(z[5]) && Math.hypot(z[1] - me.p[0], z[3] - me.p[2]) < 160)
         .map((z) => [z[0], z[1], z[2], z[3], z[4], z[5], isNum(z[6]) ? z[6] : 0]);
       me.zs = new Map(l.filter((z) => z[5] !== 'dead').map((z) => [z[0], z]));
       const json = JSON.stringify({ t: 'zs', id: c.id, l });
@@ -667,11 +942,13 @@ function onMessage(c, raw) {
       const m = matches.get(c.matchId);
       const me = m && m.players.get(c.id);
       const target = m && m.players.get(msg.id);
-      const z = me && me.zs && me.zs.get(msg.z);
+      // (survival: whoever is being held reports the bite, also of a zombie another player's game runs)
+      const own = msg.bite && m && m.mode === 'surv' && msg.id === c.id && typeof msg.z === 'string' ? m.players.get(msg.z.split('~')[0]) : me;
+      const z = own && own.zs && own.zs.get(msg.z);
       if (!z || !target || !target.alive || target.turn || t - (me.lastClaw || 0) < 150) return;
       if (Math.hypot(z[1] - target.p[0], z[3] - target.p[2]) > 4.5) return;
       me.lastClaw = t;
-      if (msg.t === 'zclaw') applyDamage(m, target, 12, null, 'claw');
+      if (msg.t === 'zclaw') applyDamage(m, target, msg.bite && m.mode === 'surv' ? 40 : m.mode === 'surv' ? Math.min(24, 9 + m.wave) : 12, null, 'claw');
       else if (target !== me) send(clients.get(target.id), { t: 'zgrab', z: msg.z });
       break;
     }
@@ -688,13 +965,13 @@ function onMessage(c, raw) {
     }
     case 'zk': {
       const m = matches.get(c.matchId);
-      if (m && m.players.has(c.id) && m.players.has(msg.id) && msg.id !== c.id) send(clients.get(msg.id), { t: 'zk' });
+      if (m && m.players.has(c.id) && m.players.has(msg.id) && msg.id !== c.id) send(clients.get(msg.id), { t: 'zk', h: msg.h ? 1 : 0 });
       break;
     }
     case 'zbitten': {
       const m = matches.get(c.matchId);
       const p = m && m.players.get(c.id);
-      if (!p || !p.alive || p.turn || p.jugg) return;
+      if (!p || !p.alive || p.turn || p.jugg || m.M) return;
       p.turn = t + 5600;
       p.v = -1;
       bcast(m, { t: 'turn', id: c.id }, c.id);
@@ -718,11 +995,47 @@ function onMessage(c, raw) {
   }
 }
 
+// ------------------------------------------------------------------ connections (real ones, or the game itself when there's no internet)
+function connect(ws) {
+  const c = { id: 'p' + nextId++, ws, state: 'lobby', name: '', skin: 'kade', weapon: 'pistol', matchId: null, windowStart: now(), count: 0, alive: true };
+  clients.set(c.id, c);
+  return c;
+}
+function disconnect(c) {
+  if (c.state === 'match') leaveMatch(c);
+  leaveLines(c.id);
+  clients.delete(c.id);
+  leaveParty(c);
+  updateQueue();
+  broadcastQueue();
+}
+let last = now();
+return {
+  clients, matches, connect, disconnect, message: onMessage,
+  waiting: () => Object.values(lines).reduce((n, L) => n + heads(L), 0),
+  /** 15 times a second */
+  tick() { const t = now(), dt = Math.min(0.5, (t - last) / 1000); last = t; for (const m of [...matches.values()]) tickMatch(m, dt); },
+  /** once a second */
+  second() { updateQueue(); broadcastQueue(); },
+};
+}
+//#core-end
+
 // ------------------------------------------------------------------ boot
+const http = require('http');
+const { WebSocketServer } = require('ws');
+const num = (k, d) => (process.env[k] === undefined || process.env[k] === '' ? d : Number(process.env[k]));
+const PORT = num('PORT', 8080);
+const FILL = num('BOTS', 20); // BOTS=0 switches the bots off
+const game = createGame(require('./weapons.json'), require('./characters.json'), {
+  FILL, MODE_BOTS: FILL > 0, MIN_PLAYERS: FILL ? 1 : num('MIN_PLAYERS', 2), MAX_PLAYERS: num('MAX_PLAYERS', 100), COUNTDOWN: num('COUNTDOWN', FILL ? 15 : 10), TEAM_WAIT: num('TEAM_WAIT', 40), BOSS: process.env.BOSS !== '0', BOSS_T: num('BOSS_T', undefined), log: (...a) => console.log(...a),
+});
+const { clients, matches } = game;
+
 const server = http.createServer((req, res) => {
   if (req.url === '/health' || req.url === '/') {
     res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, game: 'FighterSoul', version: VERSION, teams: true, online: clients.size, matches: matches.size, queue: Object.values(lines).reduce((n, L) => n + heads(L), 0) }));
+    res.end(JSON.stringify({ ok: true, game: 'FighterSoul', version: VERSION, teams: true, bots: FILL, online: clients.size, matches: matches.size, queue: game.waiting() }));
     return;
   }
   res.writeHead(404);
@@ -731,34 +1044,13 @@ const server = http.createServer((req, res) => {
 
 const wss = new WebSocketServer({ server, maxPayload: 8 * 1024 });
 wss.on('connection', (ws) => {
-  const c = { id: 'p' + nextId++, ws, state: 'lobby', name: '', skin: 'kade', weapon: 'pistol', matchId: null, windowStart: now(), count: 0, alive: true };
-  clients.set(c.id, c);
-  ws.on('message', (data) => onMessage(c, data.toString()));
-  ws.on('close', () => {
-    if (c.state === 'match') leaveMatch(c);
-    leaveLines(c.id);
-    clients.delete(c.id);
-    leaveParty(c);
-    updateQueue();
-    broadcastQueue();
-  });
+  const c = game.connect(ws);
+  ws.on('message', (data) => game.message(c, data.toString()));
+  ws.on('close', () => game.disconnect(c));
   ws.on('pong', () => { c.alive = true; });
 });
-
-// game loop
-let last = now();
-setInterval(() => {
-  const t = now();
-  const dt = (t - last) / 1000;
-  last = t;
-  for (const m of matches.values()) tickMatch(m, dt);
-}, 1000 / TICK_HZ);
-
-// queue ticker
-setInterval(() => {
-  updateQueue();
-  broadcastQueue();
-}, 1000);
+setInterval(() => game.tick(), 1000 / 15);
+setInterval(() => game.second(), 1000);
 
 // drop dead connections
 setInterval(() => {
