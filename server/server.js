@@ -3,7 +3,7 @@
 // and validates every shot so players can't simply send "I killed everyone".
 'use strict';
 
-const VERSION = '3.70'; // shown on /health, so you can see which version is really running
+const VERSION = '3.72'; // shown on /health, so you can see which version is really running
 
 //#core-begin  (everything up to #core-end also runs INSIDE the game, for playing without internet: tools/make-core.mjs copies it)
 function createGame(WEAPONS, CHARS, cfg) {
@@ -814,7 +814,7 @@ const roomSet = (s, old = {}) => {
   if (s.rule !== undefined) R.rule = CRAZY.includes(s.rule) ? s.rule : null;
   if (s.only !== undefined) R.only = ONLY.includes(s.only) ? s.only : null;
   if (typeof s.bots === 'boolean') R.bots = s.bots; if ([0, 1, 2].includes(s.skill)) R.skill = s.skill; if (typeof s.dis === 'boolean') R.dis = s.dis;
-  if (s.map !== undefined) { R.map = isMap(s.map) ? s.map : null; R.mapName = R.map ? clean(s.mapName, 20) : ''; }
+  if (s.map !== undefined) { R.map = isMap(s.map) ? s.map : null; R.mapName = R.map ? clean(s.mapName, 28) : ''; }
   // what doesn't go together
   if (R.mode !== 'tdm') R.only = null; if (!['tdm', 'gun', 'oitc', 'hide', 'surv'].includes(R.mode)) R.map = null;
   if (['trust', 'heist', 'surv', 'hide'].includes(R.mode)) R.rule = null; if ((R.mode === 'br' || R.map) && ['road', 'chicken'].includes(R.rule)) R.rule = null; if (R.mode !== 'tdm' && ['road', 'chicken'].includes(R.rule)) R.rule = null;
@@ -861,7 +861,49 @@ function onMap(c, msg, t) {
   if (msg.a === 'put' && isMap(msg.d) && t - (c.mapT || 0) > 250) {
     c.mapT = t; const code = codeOfMap(msg.d); maps.delete(code); maps.set(code, { d: msg.d, name: clean(msg.name, 20), by: clean(msg.by || c.name, 16) }); if (maps.size > 3000) maps.delete(maps.keys().next().value);
     send(c, { t: 'map', a: 'put', code });
-  } else if (msg.a === 'get' && typeof msg.code === 'string') { const q = maps.get(msg.code.toUpperCase().slice(0, 6)); send(c, q ? { t: 'map', a: 'got', code: msg.code.toUpperCase().slice(0, 6), ...q } : { t: 'map', a: 'none' }); }
+  } else if (msg.a === 'get' && typeof msg.code === 'string') { const code = msg.code.toUpperCase().slice(0, 6), e = shop.get(code), q = maps.get(code) || (e && seen(e) ? { d: e.d, name: e.t, by: e.by } : null); send(c, q ? { t: 'map', a: 'got', code: msg.code.toUpperCase().slice(0, 6), ...q } : { t: 'map', a: 'none' }); }
+}
+
+// ---- the workshop: maps people publish, with a title and a type; others search them, like them and keep favorites
+const shop = cfg.shop || new Map(), gone = cfg.gone || new Set(), TYPES = ['1v1', 'team', 'hide', 'zombie', 'gun', 'jump', 'cars', 'other'], PER = 12, MINE = 12;
+const saveShop = () => { if (cfg.saveShop) cfg.saveShop(); };
+const RUDE = /fuck|shit|bitch|cunt|nigg|fagg?ot|whore|slut|rape|porn|nazi|hitler|dick(?!en|son|er)|penis|vagina|cock(?!pit|tail|ro)|pussy|asshole|retard|kys|killyourself|sex(?!t)/;
+const rude = (s) => { const q = s.toLowerCase().replace(/0/g, 'o').replace(/[1!|]/g, 'i').replace(/3/g, 'e').replace(/4|@/g, 'a').replace(/5|\$/g, 's').replace(/7/g, 't'); return RUDE.test(q.replace(/[^a-z]/g, '')) && !/scunthorpe|grape|drape|essex|sussex/.test(q); };
+const signMap = (e) => cfg.sign(['map', e.id, e.o, hashOf(e.d), e.t, e.g, e.by, e.at].join('|'));
+/** Reported by several people, and not simply a popular map that somebody dislikes. */
+const seen = (e) => !(e.R.size >= 3 && e.R.size * 4 > e.L.size) && !(cfg.block && cfg.block.has(e.id));
+const tiles = (d) => { let n = 0; for (const q of d.slice(4).match(/[0-9]*[A-Z]/g) || []) if (!q.endsWith('A')) n += parseInt(q, 10) || 1; return n; };
+const card = (e, c) => ({ id: e.id, t: e.t, g: e.g, by: e.by, d: e.d, o: e.o, at: e.at, sig: signMap(e), l: e.L.size, f: e.F.size, n: e.D.size, ml: e.L.has(c.pid) || undefined, mf: e.F.has(c.pid) || undefined, me: e.o === c.pid || undefined });
+function onShop(c, msg, t) {
+  if (!cfg.sign || !c.pid) return; const e = typeof msg.id === 'string' ? shop.get(msg.id) : null, no = (why) => send(c, { t: 'shop', a: 'no', why });
+  if (t - (c.shT || 0) > 1000) { c.shT = t; c.shN = 0; } if (++c.shN > 40) return; // (a burst when somebody opens the workshop)
+  if (msg.a === 'list') {
+    const words = String(msg.q || '').toLowerCase().replace(/[^\w ]/g, ' ').split(/\s+/).filter(Boolean).slice(0, 6), g = TYPES.includes(msg.g) ? msg.g : null, s = ['new', 'fav', 'mine', 'got'].includes(msg.s) ? msg.s : 'top';
+    const l = [...shop.values()].filter((q) => (s === 'mine' ? q.o === c.pid : seen(q)) && (!g || q.g === g) && (s !== 'fav' || q.F.has(c.pid)) && words.every((w) => (q.t + ' ' + q.by + ' ' + q.id).toLowerCase().includes(w)));
+    const worth = (q) => q.L.size + q.F.size; l.sort((a, b) => (s === 'new' || s === 'mine' ? 0 : s === 'got' ? b.D.size - a.D.size : worth(b) - worth(a)) || b.at - a.at);
+    const p = Number.isInteger(msg.p) && msg.p > 0 ? Math.min(msg.p, 500) : 0; return send(c, { t: 'shop', a: 'list', n: msg.n, p, of: l.length, per: PER, l: l.slice(p * PER, p * PER + PER).map((q) => card(q, c)) });
+  }
+  if (msg.a === 'pub') {
+    if (!isMap(msg.d) || typeof msg.k !== 'string' || !/^[a-z0-9]{4,20}$/.test(msg.k)) return no('bad'); if (t - (c.pubT || 0) < 2500) return no('slow');
+    const title = String(msg.name || '').replace(/[^\w \-.!?&]/g, '').replace(/\s+/g, ' ').trim().slice(0, 28), g = TYPES.includes(msg.g) ? msg.g : 'other', id = codeOfMap(c.pid + msg.k), was = shop.get(id);
+    if (title.length < 3) return no('title'); if (rude(title)) return no('rude'); if (tiles(msg.d) < 6) return no('empty');
+    if (was && was.o !== c.pid) return no('bad'); if (!was && [...shop.values()].filter((q) => q.o === c.pid).length >= MINE) return no('many');
+    if ([...shop.values()].some((q) => q.d === msg.d && q.id !== id)) return no('same');
+    c.pubT = t; const n = { id, d: msg.d, t: title, g, by: rude(c.name) ? 'Player' : c.name, o: c.pid, at: was ? was.at : t, L: was ? was.L : new Set(), F: was ? was.F : new Set(), R: was ? was.R : new Set(), D: was ? was.D : new Set() }; gone.delete(id); shop.set(id, n);
+    if (shop.size > 3000) { const low = [...shop.values()].sort((a, b) => a.L.size + a.F.size - b.L.size - b.F.size || a.at - b.at)[0]; shop.delete(low.id); }
+    saveShop(); return send(c, { t: 'shop', a: 'pub', e: card(n, c) });
+  }
+  if (msg.a === 'back') {
+    // the server may have forgotten a map (it only has a memory when it isn't given a place to keep things): whoever has it, brings it back. The signature proves it is the real one
+    const r = msg.r; if (!r || !isMap(r.d) || [r.id, r.t, r.g, r.by, r.o, r.sig].some((q) => typeof q !== 'string' || q.length > 60) || !isNum(r.at) || gone.has(r.id) || shop.has(r.id) || r.sig !== signMap(r)) return;
+    shop.set(r.id, { id: r.id, d: r.d, t: r.t, g: r.g, by: r.by, o: r.o, at: r.at, L: new Set(), F: new Set(), R: new Set(), D: new Set() }); return saveShop();
+  }
+  if (msg.a === 'mine') { for (const [k, l] of [['L', msg.l], ['F', msg.f], ['D', msg.g]]) for (const id of Array.isArray(l) ? l.slice(0, 200) : []) { const q = shop.get(id); if (q && q.o !== c.pid && !q[k].has(c.pid)) { q[k].add(c.pid); saveShop(); } } return; }
+  if (!e) return no('gone');
+  if (msg.a === 'del') { if (e.o !== c.pid) return; shop.delete(e.id); gone.add(e.id); saveShop(); return send(c, { t: 'shop', a: 'del', id: e.id }); }
+  if (msg.a === 'like' || msg.a === 'fav') { if (e.o === c.pid) return no('own'); const s = msg.a === 'like' ? e.L : e.F; if (msg.on) s.add(c.pid); else s.delete(c.pid); saveShop(); return send(c, { t: 'shop', a: 'card', e: card(e, c) }); }
+  if (msg.a === 'got') { if (e.o !== c.pid && !e.D.has(c.pid)) { e.D.add(c.pid); saveShop(); } return send(c, { t: 'shop', a: 'card', e: card(e, c) }); } // (copied or played: once for each player)
+  if (msg.a === 'rep' && e.o !== c.pid) { e.R.add(c.pid); saveShop(); log(`[report] map ${e.id} "${e.t}" by ${e.by}: ${e.R.size} reports`); send(c, { t: 'shop', a: 'rep', id: e.id }); }
 }
 
 function onShot(c, m, msg) {
@@ -1032,7 +1074,7 @@ function onMessage(c, raw) {
       c.pet = /^pet_[a-z0-9_]{2,24}$/.test(msg.pet) ? msg.pet : undefined;
       c.pid = pidOf(msg.vid);
       c.banner = /^banner_[a-z0-9_]{2,24}$/.test(msg.banner) ? msg.banner : undefined;
-      send(c, { t: 'welcome', id: c.id, online: clients.size, teams: true, modes: true, trust: true, voice: true, heist: true, rooms: true });
+      send(c, { t: 'welcome', id: c.id, online: clients.size, teams: true, modes: true, trust: true, voice: true, heist: true, rooms: true, shop: !!cfg.sign });
       loadRank(c, msg.rank);
       break;
     case 'queue':
@@ -1062,6 +1104,9 @@ function onMessage(c, raw) {
       break;
     case 'map':
       onMap(c, msg, t);
+      break;
+    case 'shop':
+      onShop(c, msg, t);
       break;
     case 'top':
       if (t - (c.topT || 0) > 700) { c.topT = t; send(c, topList(c)); }
@@ -1566,11 +1611,46 @@ const num = (k, d) => (process.env[k] === undefined || process.env[k] === '' ? d
 const PORT = num('PORT', 8080);
 const FILL = num('BOTS', 20); // BOTS=0 switches the bots off
 // Ranks are signed with this, so nobody can write their own points. Set RANK_KEY on Render to a long word of your own and never change it.
-const RANK_KEY = process.env.RANK_KEY || 'fightersoul-ranks-1', ranks = new Map(); let saveT = null;
+const RANK_KEY = process.env.RANK_KEY || 'fightersoul-ranks-1', ranks = new Map(), shop = new Map(), gone = new Set(); let saveT = null;
+// Where the workshop and the ranks are kept, so a restart doesn't lose them: a file on a disk (DATA_FILE), or a secret gist in your
+// own GitHub account (GIST_TOKEN: a token that may only touch gists). With neither they live in memory until the next restart.
+const GIST = process.env.GIST_TOKEN, FILE = process.env.DATA_FILE, API = process.env.GIST_API || 'https://api.github.com', NAME = 'fightersoul-data.json';
+let store = GIST || FILE ? 'starting' : 'memory', gistId = null, dirty = false, saving = false, lastSave = 0;
+const pack = () => JSON.stringify({ v: 1, gone: [...gone].slice(-2000), shop: [...shop.values()].map((e) => ({ ...e, L: [...e.L], F: [...e.F], R: [...e.R], D: [...e.D] })), ranks: [...ranks] });
+function unpack(s) {
+  const q = JSON.parse(s); for (const id of q.gone || []) gone.add(id);
+  for (const e of q.shop || []) { const now_ = shop.get(e.id); if (now_) { for (const k of ['L', 'F', 'R', 'D']) for (const p of e[k] || []) now_[k].add(p); } else if (!gone.has(e.id)) shop.set(e.id, { ...e, L: new Set(e.L), F: new Set(e.F), R: new Set(e.R), D: new Set(e.D) }); }
+  for (const [k, r] of q.ranks || []) if (!ranks.has(k)) ranks.set(k, r);
+}
+const github = async (path, o = {}) => { const r = await fetch(path.startsWith('http') ? path : API + path, { ...o, signal: AbortSignal.timeout(20000), headers: { authorization: 'Bearer ' + GIST, accept: 'application/vnd.github+json', 'user-agent': 'FighterSoul', 'content-type': 'application/json' } }); if (!r.ok) throw new Error('GitHub says ' + r.status); return r; };
+async function loadData() {
+  try {
+    if (FILE) { try { unpack(require('fs').readFileSync(FILE, 'utf8')); } catch (e) { if (e.code !== 'ENOENT') throw e; } }
+    else if (GIST) {
+      for (let p = 1; p <= 10 && !gistId; p++) { const l = await (await github('/gists?per_page=100&page=' + p)).json(); const g = l.find((q) => q.files && q.files[NAME]); if (g) gistId = g.id; if (l.length < 100) break; }
+      if (!gistId) gistId = (await (await github('/gists', { method: 'POST', body: JSON.stringify({ description: 'FighterSoul: workshop maps and ranks (written by the game server, do not edit)', public: false, files: { [NAME]: { content: pack() } } }) })).json()).id;
+      else { const f = (await (await github('/gists/' + gistId)).json()).files[NAME]; unpack(f.truncated ? await (await github(f.raw_url)).text() : f.content); }
+    } else return;
+    if (GIST && store === 'starting') { lastSave = Date.now() + 60000; setTimeout(async () => { try { const f = (await (await github('/gists/' + gistId)).json()).files[NAME]; unpack(f.truncated ? await (await github(f.raw_url)).text() : f.content); } catch {} }, 90000); } // (during an update the old server saves for the last time a moment after this one has read the list)
+    store = 'saved'; console.log(`[data] ${shop.size} maps, ${ranks.size} ranks`);
+  } catch (e) { store = 'error'; console.log('[data] could not load: ' + e.message + '. Trying again'); setTimeout(loadData, 30000); }
+}
+/** Never before everything has been read: that would write an empty list over the real one. */
+async function saveData(force) {
+  if (!dirty || saving || !gistId && !FILE || !['saved', 'retry'].includes(store) || (!force && Date.now() - lastSave < (FILE ? 5000 : 60000))) return;
+  saving = true; dirty = false; lastSave = Date.now();
+  try { if (FILE) { const fs = require('fs'); fs.writeFileSync(FILE + '.new', pack()); fs.renameSync(FILE + '.new', FILE); } else await github('/gists/' + gistId, { method: 'PATCH', body: JSON.stringify({ files: { [NAME]: { content: pack() } } }) }); store = 'saved'; }
+  catch (e) { dirty = true; store = 'retry'; console.log('[data] could not save: ' + e.message); }
+  saving = false;
+}
+setInterval(() => saveData(false), 5000);
+// Render says goodbye before it stops the server: save first
+for (const s of ['SIGTERM', 'SIGINT']) process.on(s, async () => { for (let i = 0; i < 40 && saving; i++) await new Promise((r) => setTimeout(r, 250)); await saveData(true); process.exit(0); });
+loadData();
 const game = createGame(require('./weapons.json'), require('./characters.json'), {
-  DISASTERS: process.env.DISASTERS !== '0', DIS_T: num('DIS_T', undefined), DIS_KIND: process.env.DIS_KIND, PREP: num('PREP', undefined), ranks,
+  DISASTERS: process.env.DISASTERS !== '0', DIS_T: num('DIS_T', undefined), shop, gone, saveShop: () => { dirty = true; }, block: new Set((process.env.BLOCK_MAPS || '').toUpperCase().split(/[^A-Z]+/).filter(Boolean)), DIS_KIND: process.env.DIS_KIND, PREP: num('PREP', undefined), ranks,
   sign: (s) => require('crypto').createHmac('sha256', RANK_KEY).update(s).digest('hex').slice(0, 24),
-  saveRanks: () => { if (process.env.RANK_FILE && !saveT) saveT = setTimeout(() => { saveT = null; try { require('fs').writeFileSync(process.env.RANK_FILE, JSON.stringify([...ranks])); } catch {} }, 5000); },
+  saveRanks: () => { dirty = true; if (process.env.RANK_FILE && !saveT) saveT = setTimeout(() => { saveT = null; try { require('fs').writeFileSync(process.env.RANK_FILE, JSON.stringify([...ranks])); } catch {} }, 5000); },
   FILL, MODE_BOTS: FILL > 0, MIN_PLAYERS: FILL ? 1 : num('MIN_PLAYERS', 2), MAX_PLAYERS: num('MAX_PLAYERS', 100), COUNTDOWN: num('COUNTDOWN', FILL ? 15 : 10), TEAM_WAIT: num('TEAM_WAIT', 40), BOSS: process.env.BOSS !== '0', BOSS_T: num('BOSS_T', undefined), log: (...a) => console.log(...a),
 });
 const { clients, matches } = game;
@@ -1579,7 +1659,7 @@ if (process.env.RANK_FILE) try { for (const [k, r] of JSON.parse(require('fs').r
 const server = http.createServer((req, res) => {
   if (req.url === '/health' || req.url === '/') {
     res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, game: 'FighterSoul', version: VERSION, teams: true, rooms: true, bots: FILL, online: clients.size, matches: matches.size, queue: game.waiting() }));
+    res.end(JSON.stringify({ ok: true, game: 'FighterSoul', version: VERSION, teams: true, rooms: true, data: store, workshop: shop.size, rankKey: !!process.env.RANK_KEY, bots: FILL, online: clients.size, matches: matches.size, queue: game.waiting() }));
     return;
   }
   res.writeHead(404);
