@@ -1,9 +1,9 @@
 // FighterSoul online battle server
-// Plain Node.js + WebSocket. Server owns health, damage, kills and the storm,
+// Plain Node.js + WebSocket. Server owns health, damage, kills and the gas (called storm in the code),
 // and validates every shot so players can't simply send "I killed everyone".
 'use strict';
 
-const VERSION = '3.72'; // shown on /health, so you can see which version is really running
+const VERSION = '3.73'; // shown on /health, so you can see which version is really running
 
 //#core-begin  (everything up to #core-end also runs INSIDE the game, for playing without internet: tools/make-core.mjs copies it)
 function createGame(WEAPONS, CHARS, cfg) {
@@ -261,7 +261,7 @@ function startMatch(teams, size = 1, mode = 'br', room = null) {
     room: room ? room.code : null, only: (room && mode === 'tdm' && room.only) || null, map, dis: room ? (room.dis ? { t: 35, n: 0 } : null) : mode === 'br' && cfg.DISASTERS !== false ? { t: cfg.DIS_T ?? 80 + Math.random() * 70, n: 0 } : null, bounty: null, hide: null,
     id, seed, mapSize, mode, M, arena: arena ? { x: mid[0], z: mid[1], r: M.r || ARENA_R } : null, biome: arena ? arena[1] : BIOMES[Math.floor(Math.random() * BIOMES.length)],
     size, players, started: now(), over: false, left: M && M.time ? M.time : 0, score: [0, 0], shareT: 0, secT: 0,
-    taken: new Set(), chests: new Set(), vaults: new Set(), racks: new Set(), wrecks: new Set(), // loot is shared: each item / chest / suit once
+    taken: new Set(), chests: new Set(), vaults: new Set(), racks: new Set(), masks: new Map(), supers: 0, wrecks: new Set(), // loot is shared: each item / chest / suit once
     boss: null, bossT: mode === 'br' && cfg.BOSS !== false && !room ? (cfg.BOSS_T ?? 75 + Math.random() * 45) : 0,
     wave: 0, rest: 14, left0: new Map(), kicks: [], trust: null, heist: null, rule, birds: null,
     storm: arena
@@ -375,7 +375,7 @@ function comeBack(m, p, swap = false) {
     if (q > bs) { bs = q; best = at; }
   }
   if (p.jugg) { const C = CHARS[p.skin] || CHARS.kade; p.jugg = null; p.maxHp = C.hp; p.maxSh = 100; p.armor = C.armor; p.allowed = p.before || p.allowed; } // (the suit is gone)
-  p.v = -1; p.sv = -1; p.alive = true; p.back = 0; p.turn = 0; p.hp = p.maxHp; p.sh = m.hide ? 0 : p.perk === 'shield' ? 100 : 50; p.p = best; p.hist = [{ t: now(), p: best }]; p.lastHurt = now(); p.safe = now() + 1500; p.warp = now() + 2500;
+  p.mask = null; p.v = -1; p.sv = -1; p.alive = true; p.back = 0; p.turn = 0; p.hp = p.maxHp; p.sh = m.hide ? 0 : p.perk === 'shield' ? 100 : 50; p.p = best; p.hist = [{ t: now(), p: best }]; p.lastHurt = now(); p.safe = now() + 1500; p.warp = now() + 2500;
   if (p.bot) p.host = hostFor(m, best, null) || p.host;
   bcast(m, { t: 'spawn', id: p.id, p: best, hp: p.hp, sh: p.sh, host: p.host || undefined });
   if (m.mode === 'gun' || m.mode === 'oitc') arm(m, p);
@@ -682,6 +682,20 @@ function juggAbsorb(m, target, z, dmg) {
   return 0;
 }
 
+// ---- the gas and the masks (same numbers as src/game/gasmask.ts): seconds of clean air in the gas
+const MASK = { mask: 30, supermask: 90 }, JUGG_AIR = 180;
+/** Picked up: a dropped one has what was left in it. Super ones exist only in vaults (two each), so somebody has to open one first. */
+function giveMask(m, p, n, k) {
+  const d = m.masks.get(n); if (!d) { if (n.includes('.') || (k === 'supermask' && ++m.supers > m.vaults.size * 2)) k = 'mask'; p.masks = (p.masks || 0) + 1; if (p.masks > 15) return; }
+  if (d) { k = d.k; m.masks.delete(n); } const left = d ? d.left : MASK[k]; if (!p.jugg && (!p.mask || left > p.mask.left)) p.mask = { k, left };
+}
+/** One second in the gas. True: the mask kept it out. */
+function breathe(m, p) {
+  const A = p.jugg ? (p.jugg.air > 0 ? p.jugg : null) : p.mask; if (!A) return false;
+  const left = p.jugg ? --A.air : --A.left; if (left <= 0) { bcast(m, { t: 'mask', a: 'break', id: p.id }); if (!p.jugg) p.mask = null; } return true;
+}
+const maskOf = (p) => (p.jugg ? (p.jugg.air > 0 ? [3, p.jugg.air] : undefined) : p.mask ? [p.mask.k === 'supermask' ? 2 : 1, p.mask.left] : undefined);
+
 // ---- ranks: points for how you do against other people. The server works them out and signs them, so nobody can make up their own
 const RANKS = [0, 200, 500, 900, 1400, 2000], monthNo = (at = Date.now()) => { const d = new Date(at); return d.getUTCFullYear() * 12 + d.getUTCMonth(); };
 const board = cfg.ranks || new Map(); // pid -> { n: name, p: points, m: month, s: skin }
@@ -797,7 +811,7 @@ function riseIf(m, p, c) {
   const S = p.soul; if (!S || S.e < 100 || p.risen || m.over || p.alive) return;
   p.risen = true; p.soul = null; const s = m.storm, d = Math.hypot(S.p[0] - s.cx, S.p[2] - s.cz), k = d > s.r * 0.85 ? (s.r * 0.8) / (d || 1) : 1, at = [s.cx + (S.p[0] - s.cx) * k, 0, s.cz + (S.p[2] - s.cz) * k];
   const C = CHARS[p.skin] || CHARS.kade; p.jugg = null; p.maxHp = C.hp; p.maxSh = 100; p.armor = C.armor; p.allowed = new Set([c.weapon, C.weapon, 'shotgun', 'rifle', 'pistol', 'pickaxe'].filter((w) => WEAPONS[w] && w !== 'minigun' && ['hitscan', 'laser', 'melee'].includes(WEAPONS[w].type)));
-  p.v = p.sv = -1; p.alive = true; p.turn = 0; p.hp = Math.round(p.maxHp * 0.75); p.sh = 25; p.p = at; p.hist = [{ t: now(), p: at }]; p.lastHurt = now(); p.safe = now() + 2500; p.warp = now() + 3000; p.w = 'rifle';
+  p.mask = null; p.v = p.sv = -1; p.alive = true; p.turn = 0; p.hp = Math.round(p.maxHp * 0.75); p.sh = 25; p.p = at; p.hist = [{ t: now(), p: at }]; p.lastHurt = now(); p.safe = now() + 2500; p.warp = now() + 3000; p.w = 'rifle';
   for (const q of m.players.values()) if (q === p || (m.size > 1 && q.team === p.team)) q.place = 0;
   bcast(m, { t: 'soul', id: p.id, off: 1 }); bcast(m, { t: 'spawn', id: p.id, p: at, hp: p.hp, sh: p.sh, soul: 1 });
 }
@@ -1005,6 +1019,7 @@ function tickMatch(m, dt) {
     for (const p of m.players.values()) {
       if (!p.alive || p.turn) continue;
       if (Math.hypot(p.p[0] - s.cx, p.p[2] - s.cz) > s.r) {
+        if (breathe(m, p)) continue;
         p.hp -= dps;
         p.lastHurt = now();
         if (p.hp <= 0) killPlayer(m, p, null, 'storm');
@@ -1016,7 +1031,7 @@ function tickMatch(m, dt) {
   // who gets to hear about whom: people near you 15 times a second, everybody else about once a second (with 100
   // players on a map almost 2 km wide, sending everyone everything would be 10,000 positions per tick)
   m.tick = (m.tick || 0) + 1;
-  const pack = (p) => ({ id: p.id, p: p.p, yaw: p.yaw, pitch: p.pitch, w: p.w, c: p.c || 0, hp: Math.max(0, Math.round(p.hp)), sh: Math.round(p.sh), alive: p.alive, v: p.v ?? -1, vy: p.vy || 0, vf: p.vf, vq: p.vq, r: p.r || 0, vs: p.vs || 0, sv: p.sv >= 0 ? p.sv : undefined, ss: p.sv >= 0 ? p.ss : undefined, vb: p.vb || undefined, em: p.em || undefined, gl: p.gl || undefined, em: p.em || undefined, jt: p.jt || undefined });
+  const pack = (p) => ({ id: p.id, p: p.p, yaw: p.yaw, pitch: p.pitch, w: p.w, c: p.c || 0, hp: Math.max(0, Math.round(p.hp)), sh: Math.round(p.sh), alive: p.alive, v: p.v ?? -1, vy: p.vy || 0, vf: p.vf, vq: p.vq, r: p.r || 0, vs: p.vs || 0, sv: p.sv >= 0 ? p.sv : undefined, ss: p.sv >= 0 ? p.ss : undefined, vb: p.vb || undefined, em: p.em || undefined, gl: p.gl || undefined, em: p.em || undefined, jt: p.jt || undefined, mk: maskOf(p) });
   const all = [...m.players.values()].map((p) => ({ p, json: JSON.stringify(pack(p)) }));
   const tail = JSON.stringify({ storm: [+s.cx.toFixed(2), +s.cz.toFixed(2), +s.r.toFixed(2), s.phase, s.state], stormT: Math.max(0, +s.t.toFixed(1)) }).slice(1);
   all.forEach((me, i) => {
@@ -1344,13 +1359,17 @@ function onMessage(c, raw) {
         if (m.taken.has(n)) return send(c, { t: 'loot', a: 'deny', n, w: msg.w }); // someone else got it first
         m.taken.add(n);
         if (typeof msg.w === 'string' && WEAPONS[msg.w] && msg.w !== 'minigun' && !m.only && !m.hide) p.allowed.add(msg.w); // you can now use what you picked up
+        if (Object.hasOwn(MASK, msg.k)) giveMask(m, p, n, msg.k);
         bcast(m, { t: 'loot', a: 'take', id: c.id, n }, c.id);
       } else if (msg.a === 'chest' && Number.isInteger(msg.i) && msg.i >= 0 && msg.i < 60000) {
         if (m.chests.has(msg.i)) return send(c, { t: 'loot', a: 'chestdeny', i: msg.i });
         m.chests.add(msg.i);
         bcast(m, { t: 'loot', a: 'chest', id: c.id, i: msg.i }, c.id);
-      } else if (msg.a === 'drop' && n && ['weapon', 'health', 'shield', 'mats', 'ammo', 'gas', 'jetpack'].includes(msg.k) && isVec(msg.p)) {
+      } else if (msg.a === 'drop' && n && ['weapon', 'health', 'shield', 'mats', 'ammo', 'gas', 'jetpack', 'mask', 'supermask'].includes(msg.k) && isVec(msg.p)) {
         if (Math.hypot(msg.p[0] - p.p[0], msg.p[2] - p.p[2]) > 12 && !(m.bossDead && t - m.bossDead.t < 8000 && Math.hypot(msg.p[0] - m.bossDead.p[0], msg.p[2] - m.bossDead.p[2]) < 25)) return; // drops land next to you or the chest you opened
+        if (Object.hasOwn(MASK, msg.k)) { // the mask of somebody who was eliminated (what's left of it), or a fresh one from a chest
+          if (p.alive ? msg.k !== 'mask' : !p.mask || p.mask.k !== msg.k) return; const left = p.alive ? MASK.mask : p.mask.left; m.masks.set(n, { k: msg.k, left }); msg.amt = left; if (!p.alive) p.mask = null;
+        }
         bcast(m, {
           t: 'loot', a: 'drop', id: c.id, n, k: msg.k, p: msg.p,
           w: typeof msg.w === 'string' && WEAPONS[msg.w] ? msg.w : undefined,
@@ -1496,7 +1515,7 @@ function onMessage(c, raw) {
       if (!p || !p.alive || p.jugg || !Number.isInteger(msg.r) || msg.r < 0 || msg.r > 9999 || m.racks.has(msg.r)) return;
       m.racks.add(msg.r);
       p.before = p.allowed;
-      p.jugg = { visor: JUGG_VISOR, zones: { ...JUGG_ZONES } };
+      p.jugg = { visor: JUGG_VISOR, zones: { ...JUGG_ZONES }, air: JUGG_AIR }; // (the helmet has its own gas mask)
       p.maxHp = 250; p.maxSh = 250; p.hp = 250; p.sh = 250; p.armor = 0;
       p.allowed = new Set(['minigun', 'pickaxe']);
       p.w = 'minigun';
