@@ -3,7 +3,7 @@
 // and validates every shot so players can't simply send "I killed everyone".
 'use strict';
 
-const VERSION = '3.60'; // shown on /health, so you can see which version is really running
+const VERSION = '3.63'; // shown on /health, so you can see which version is really running
 
 //#core-begin  (everything up to #core-end also runs INSIDE the game, for playing without internet: tools/make-core.mjs copies it)
 function createGame(WEAPONS, CHARS, cfg) {
@@ -51,14 +51,19 @@ const MODES = {
   oitc: { total: 8, time: 420, back: 3.5, lives: 5 },
   surv: { total: 4, coop: true },
   trust: { total: 8, time: 360, r: 140 }, // Trust Nobody: 6 loyal fighters, 2 secret traitors, one life
+  heist: { teams: 2, total: 10, time: 150, back: 5, r: 210, party: 5 }, // Getaway: one side gets the gold out, the other stops them; then they swap. time: one round
+  crazy: { teams: 2, total: 12, goal: 40, time: 300, back: 3, party: 6, as: 'tdm' }, // Crazy Day: a team match with the rule of the day
 };
 /** Gun Game: every elimination gives you the next one. An elimination with the last one wins. */
 const LADDER = ['rifle', 'smg', 'tactical', 'burst', 'lmg', 'revolver', 'shotgun', 'heavyar', 'silenced', 'dmr', 'autoshot', 'scoped', 'sniper', 'pistol', 'pickaxe'];
+/** One crazy rule a day, the same for everybody (days change at midnight UTC). The game has the same list in src/game/crazy.ts. */
+const CRAZY = ['moon', 'chicken', 'heads', 'road', 'bounce', 'golden', 'jets', 'coffee'];
+const ruleOf = (at) => CRAZY[Math.floor(at / 86400e3) % CRAZY.length];
 /** Towns where the small modes are played: [seed, biome, x, z] (made with sim/arenas.ts, so the server knows where they are). */
 const ARENAS = [[1000,"west",-250,-250],[1131,"west",-250,-250],[1262,"west",-250,-250],[3931,"city",-250,-250],[4062,"city",-250,-250],[6862,"desert",-150,-250],[6993,"desert",250,-250],[8816,"snow",-150,50],[8947,"snow",-250,-250],[10770,"meadow",250,-50],[12724,"autumn",-150,50],[13701,"jungle",50,150],[14678,"neon",250,-150],[14809,"neon",-150,-150],[16632,"volcano",-250,-250],[17609,"night",-250,-250],[17740,"night",-250,50],[19563,"dusk",-250,-50],[20540,"rain",-250,150]];
 const ARENA_SIZE = 400, ARENA_R = 72;
 
-const lines = { 1: null, 2: null, 3: null, 4: null, tdm: null, gun: null, oitc: null, surv: null, trust: null };
+const lines = { 1: null, 2: null, 3: null, 4: null, tdm: null, gun: null, oitc: null, surv: null, trust: null, heist: null, crazy: null };
 for (const k of Object.keys(lines)) lines[k] = MODES[k] ? { key: k, mode: k, size: k === 'surv' ? 4 : 1, groups: [], at: null } : { key: k, mode: 'br', size: Number(k), groups: [], at: null };
 const heads = (L) => L.groups.reduce((n, g) => n + g.ids.length, 0);
 const TEAM_WAIT = cfg.TEAM_WAIT ?? 40; // seconds: after this, two groups play each other even if teams aren't full
@@ -96,6 +101,7 @@ function updateQueue() {
     for (const g of L.groups) if (n + g.ids.length <= maxFor(L)) { go.push(g); n += g.ids.length; } else stay.push(g);
     L.groups = stay;
     if (L.mode === 'surv') startMatch([go.flatMap((g) => g.ids)], 4, 'surv');
+    else if (L.mode !== 'br' && MODES[L.mode].party) startMatch(go.map((g) => g.ids), 1, L.mode); // (friends stay together)
     else startMatch(makeTeams(L.size, go), L.size, L.mode);
   }
 }
@@ -127,7 +133,7 @@ function leaveParty(c) {
 }
 function onParty(c, msg) {
   if (!c.name || c.state === 'match') return;
-  const mode = msg.mode === 'surv' || msg.mode === 'trust' ? msg.mode : 'br', size = mode === 'surv' ? 4 : mode === 'trust' ? 8 : [2, 3, 4].includes(msg.size) ? msg.size : 2;
+  const mode = ['surv', 'trust', 'heist', 'crazy'].includes(msg.mode) ? msg.mode : 'br', size = mode === 'surv' ? 4 : mode === 'trust' ? 8 : mode !== 'br' ? MODES[mode].party : [2, 3, 4].includes(msg.size) ? msg.size : 2;
   if (msg.a === 'leave') { leaveLines(c.id); if (c.state === 'queue') c.state = 'lobby'; leaveParty(c); return; }
   if (msg.a === 'create' || msg.a === 'join') {
     let code = String(msg.code || '').toUpperCase().replace(/[^A-Z]/g, '').slice(0, 4);
@@ -185,7 +191,8 @@ function shareBots(m) {
 
 function startMatch(teams, size = 1, mode = 'br') {
   teams = teams.map((t) => [...t]);
-  const M = MODES[mode], real = teams.flat(), info = new Map(real.map((id) => [id, clients.get(id)]));
+  const M = MODES[mode], rule = mode === 'crazy' ? cfg.RULE || ruleOf(Date.now()) : undefined; if (M && M.as) mode = M.as;
+  const real = teams.flat(), info = new Map(real.map((id) => [id, clients.get(id)]));
   const id = 'm' + nextId++;
   // bots take the empty places
   let bn = 0;
@@ -198,7 +205,10 @@ function startMatch(teams, size = 1, mode = 'br') {
   if (M && M.teams) {
     // two even sides; people who came together stay together when it fits
     const side = [[], []];
-    for (const t of teams.sort((x, y) => y.length - x.length)) (side[0].length <= side[1].length ? side[0] : side[1]).push(...t);
+    for (const t of teams.sort((x, y) => y.length - x.length)) {
+      const s = side[0].length < side[1].length || (side[0].length === side[1].length && Math.random() < 0.5) ? 0 : 1;
+      if (side[s].length + t.length <= M.total / 2) side[s].push(...t); else for (const q of t) side[side[s].length < M.total / 2 ? s : 1 - s].push(q);
+    }
     if (MODE_BOTS) for (const q of side) while (q.length < M.total / 2) q.push(bot());
     teams = side.filter((q) => q.length); size = M.total / 2;
   } else if (M && !M.coop) { teams = teams.flat().map((q) => [q]); if (MODE_BOTS) while (teams.length < M.total) teams.push([bot()]); size = 1; }
@@ -215,7 +225,8 @@ function startMatch(teams, size = 1, mode = 'br') {
   // where people start: a ring that grows with the lobby, so two friends can find each other on a map this big
   const ring = M ? (M.coop ? 5 : mode === 'trust' ? 7 : ARENA_R * 0.72) : Math.min(mapSize * 0.7, 42 + 10 * n);
   const room = Math.max(0, mapSize - ring - 40);
-  const mid = arena ? [arena[2], arena[3]] : [(Math.random() * 2 - 1) * room, (Math.random() * 2 - 1) * room];
+  const mk = mode === 'heist' ? ARENA_SIZE - M.r - 10 : ARENA_SIZE, crew = Math.random() < 0.5 ? 0 : 1; // (Getaway needs room for the chase)
+  const mid = arena ? [Math.max(-mk, Math.min(mk, arena[2])), Math.max(-mk, Math.min(mk, arena[3]))] : [(Math.random() * 2 - 1) * room, (Math.random() * 2 - 1) * room];
   const seed = arena ? arena[0] : Math.floor(Math.random() * 1e9);
   const players = new Map();
   const startAngle = Math.random() * Math.PI * 2;
@@ -223,7 +234,7 @@ function startMatch(teams, size = 1, mode = 'br') {
     const c = info.get(cid);
     // teams stand round the ring; teammates start side by side
     const T = teamOf.get(cid), a = startAngle + (T.k / teams.length) * Math.PI * 2;
-    const r = n > 12 && !M ? ring * Math.sqrt(0.08 + 0.92 * ((T.k * 0.618034) % 1)) : ring; // big lobbies fill the circle, small ones stand round it
+    const r = mode === 'heist' ? (T.k === crew ? 9 : 62) : n > 12 && !M ? ring * Math.sqrt(0.08 + 0.92 * ((T.k * 0.618034) % 1)) : ring; // big lobbies fill the circle, small ones stand round it
     const off = (T.i - (T.n - 1) / 2) * 3;
     const p = [mid[0] + Math.sin(a) * r + Math.cos(a) * off, 0, mid[1] + Math.cos(a) * r - Math.sin(a) * off];
     if (!c.bot) { c.state = 'match'; c.matchId = id; }
@@ -243,19 +254,21 @@ function startMatch(teams, size = 1, mode = 'br') {
     size, players, started: now(), over: false, left: M && M.time ? M.time : 0, score: [0, 0], shareT: 0, secT: 0,
     taken: new Set(), chests: new Set(), vaults: new Set(), racks: new Set(), wrecks: new Set(), // loot is shared: each item / chest / suit once
     boss: null, bossT: mode === 'br' && cfg.BOSS !== false ? (cfg.BOSS_T ?? 75 + Math.random() * 45) : 0,
-    wave: 0, rest: 14, left0: new Map(), kicks: [], trust: null,
+    wave: 0, rest: 14, left0: new Map(), kicks: [], trust: null, heist: null, rule, birds: null,
     storm: arena
-      ? { cx: mid[0], cz: mid[1], r: M.r || ARENA_R, fromR: M.r || ARENA_R, toR: M.r || ARENA_R, state: 'arena', t: 9999, dur: 20, phase: 4, tick: 1 }
+      ? { cx: mid[0], cz: mid[1], r: mode === 'heist' ? 700 : M.r || ARENA_R, fromR: M.r || ARENA_R, toR: mode === 'heist' ? 700 : M.r || ARENA_R, state: 'arena', t: 9999, dur: 20, phase: 4, tick: 1 }
       : { cx: mid[0] + (Math.random() - 0.5) * ring * 0.8, cz: mid[1] + (Math.random() - 0.5) * ring * 0.8, r: mapSize * 1.5, fromR: 0, toR: 0, state: 'wait', t: 45 + Math.round(mapSize * 0.05), dur: 20, phase: 0, tick: 1 },
   };
   matches.set(id, m);
   for (const p of players.values()) if (p.bot) p.host = hostFor(m, p.p, null);
   if (mode === 'gun' || mode === 'oitc') for (const p of players.values()) if (!p.bot) p.allowed = new Set([mode === 'gun' ? LADDER[0] : 'pistol', 'pickaxe']);
   const startMsg = {
-    t: 'start', matchId: id, seed, biome: m.biome, mapSize, structures: 0, size, mode, arena: m.arena || undefined, goal: M ? (mode === 'gun' ? LADDER.length : M.goal) : undefined, ladder: mode === 'gun' ? LADDER : undefined, lives: M ? M.lives : undefined, bots: bn,
+    t: 'start', matchId: id, seed, biome: m.biome, mapSize, structures: 0, size, mode, rule, crew: mode === 'heist' ? crew : undefined, arena: m.arena || undefined, goal: M ? (mode === 'gun' ? LADDER.length : M.goal) : undefined, ladder: mode === 'gun' ? LADDER : undefined, lives: M ? M.lives : undefined, bots: bn,
     players: [...players.values()].map((p) => ({ id: p.id, team: p.team, name: p.name, skin: p.skin, look: p.look, nameFx: p.nameFx, banner: p.banner, crown: p.crown, pet: p.pet, pid: p.bot ? undefined : (info.get(p.id) || {}).pid, bot: p.bot || undefined, skill: p.skill, host: p.host || undefined, spawn: p.p, w: p.bot ? p.w : undefined })),
   };
   if (mode === 'trust') m.trust = makeTrust(m);
+  if (mode === 'heist') m.heist = { round: 1, crew, bank: null, exit: null, spots: [], gold: null, k: 0, nextIn: 0, age: 0 };
+  if (rule === 'chicken') m.birds = { spots: null, l: [], k: 0 };
   for (const cid of real) send(clients.get(cid), startMsg);
   if (m.trust) tellRoles(m);
   tellVoices(m);
@@ -301,6 +314,7 @@ function killedInMode(m, victim, killer, why) {
   if (m.trust) return killedInTrust(m, victim, by, why);
   if (by) by.kills++;
   bcast(m, { t: 'kill', victim: victim.id, killer: killer ? killer.id : null, kills: killer ? killer.kills : 0, why });
+  if (m.heist && dropGold(m, victim)) tellGold(m);
   if (m.mode === 'surv') {
     if (!humans(m).some((p) => p.alive)) finish(m, null);
     return;
@@ -335,18 +349,19 @@ function arm(m, p) {
 }
 function tellScore(m) {
   if (m.trust) return bcast(m, { t: 'score', left: Math.max(0, Math.ceil(m.left)), l: [] }); // (who eliminated whom stays a secret)
-  bcast(m, { t: 'score', left: Math.max(0, Math.ceil(m.left)), team: m.mode === 'tdm' ? m.score : undefined, l: [...m.players.values()].filter((p) => !p.gone).map((p) => [p.id, p.kills, m.mode === 'gun' ? p.lv : p.lives, p.deaths]) });
+  bcast(m, { t: 'score', left: Math.max(0, Math.ceil(m.left)), team: m.M.teams ? m.score : undefined, l: [...m.players.values()].filter((p) => !p.gone).map((p) => [p.id, p.kills, m.mode === 'gun' ? p.lv : p.lives, p.deaths]) });
 }
 /** Back on your feet, as far from the enemy as the arena allows. */
-function comeBack(m, p) {
-  let best = null, bs = -1;
+function comeBack(m, p, swap = false) {
+  let best = null, bs = -1; const H = m.heist, near = H && (goldAt(m) || H.bank);
   for (let i = 0; i < 14; i++) {
     const a = Math.random() * Math.PI * 2, r = m.mode === 'surv' ? 3 + Math.random() * 8 : m.arena.r * (0.25 + Math.random() * 0.55), at = [m.arena.x + Math.sin(a) * r, 0, m.arena.z + Math.cos(a) * r];
+    if (near) { const d = swap ? (p.team === H.crew ? 9 : 62) + Math.random() * 6 : 45 + Math.random() * 40; at[0] = near[0] + Math.sin(a) * d; at[2] = near[1] + Math.cos(a) * d; const o = Math.hypot(at[0] - m.arena.x, at[2] - m.arena.z), k = Math.min(1, (m.arena.r - 12) / (o || 1)); at[0] = m.arena.x + (at[0] - m.arena.x) * k; at[2] = m.arena.z + (at[2] - m.arena.z) * k; }
     let q = 999; for (const o of m.players.values()) if (o.alive && o !== p && !friends(m, o, p)) q = Math.min(q, Math.hypot(o.p[0] - at[0], o.p[2] - at[2]));
     if (q > bs) { bs = q; best = at; }
   }
   if (p.jugg) { const C = CHARS[p.skin] || CHARS.kade; p.jugg = null; p.maxHp = C.hp; p.maxSh = 100; p.armor = C.armor; p.allowed = p.before || p.allowed; } // (the suit is gone)
-  p.alive = true; p.back = 0; p.turn = 0; p.hp = p.maxHp; p.sh = p.perk === 'shield' ? 100 : 50; p.p = best; p.hist = [{ t: now(), p: best }]; p.lastHurt = now(); p.safe = now() + 1500; p.warp = now() + 2500;
+  p.v = -1; p.sv = -1; p.alive = true; p.back = 0; p.turn = 0; p.hp = p.maxHp; p.sh = p.perk === 'shield' ? 100 : 50; p.p = best; p.hist = [{ t: now(), p: best }]; p.lastHurt = now(); p.safe = now() + 1500; p.warp = now() + 2500;
   if (p.bot) p.host = hostFor(m, best, null) || p.host;
   bcast(m, { t: 'spawn', id: p.id, p: best, hp: p.hp, sh: p.sh, host: p.host || undefined });
   if (m.mode === 'gun' || m.mode === 'oitc') arm(m, p);
@@ -358,9 +373,9 @@ function finish(m, team) {
   const l = [...m.players.values()].filter((p) => !p.gone);
   const won = (p) => (m.trust ? m.trust.roles.get(p.id) === team : p.team === team);
   const worth = (p) => (won(p) ? 1e6 : 0) + (m.mode === 'gun' ? p.lv * 1e3 : m.mode === 'oitc' ? Math.max(0, p.lives) * 1e3 : 0) + p.kills * 10 - p.deaths * 0.01;
-  l.sort((a, b) => worth(b) - worth(a)).forEach((p, i) => { p.place = m.mode === 'tdm' || m.trust ? (won(p) ? 1 : 2) : m.mode === 'surv' ? 1 : i + 1; });
+  l.sort((a, b) => worth(b) - worth(a)).forEach((p, i) => { p.place = m.M.teams || m.trust ? (won(p) ? 1 : 2) : m.mode === 'surv' ? 1 : i + 1; });
   const top = l[0] || null;
-  bcast(m, { t: 'end', mode: m.mode, wave: m.mode === 'surv' ? m.wave : undefined, winner: team !== null && top ? top.id : null, team, score: m.mode === 'tdm' ? m.score : undefined, done: m.trust ? m.trust.done : undefined, standings: l.map((p) => ({ id: p.id, role: m.trust ? m.trust.roles.get(p.id) : undefined, team: p.team, name: p.name, kills: p.kills, deaths: p.deaths, lv: p.lv, place: p.place, bot: p.bot || undefined })) });
+  bcast(m, { t: 'end', mode: m.mode, wave: m.mode === 'surv' ? m.wave : undefined, winner: team !== null && top ? top.id : null, team, score: m.M.teams ? m.score : undefined, rule: m.rule, done: m.trust ? m.trust.done : undefined, standings: l.map((p) => ({ id: p.id, role: m.trust ? m.trust.roles.get(p.id) : undefined, team: p.team, name: p.name, kills: p.kills, deaths: p.deaths, lv: p.lv, place: p.place, bot: p.bot || undefined })) });
   log(`[match ${m.id}] ${m.mode} ended`);
   closeMatch(m);
 }
@@ -474,6 +489,64 @@ function tickTrust(m, dt) {
   if (T.dead > 8) { const [loyal, traitors] = trustEnd(m); if (!m.over) finish(m, loyal > traitors * 2 ? 'loyal' : 'traitor'); }
 }
 
+// ---- Getaway: the crew carries the gold from the bank to the helicopter, the others bring it back. Half time: they swap
+const goldAt = (m) => { const g = m.heist.gold; if (!g) return null; const p = g.by && m.players.get(g.by); return p ? [p.p[0], p.p[2]] : g.p; };
+const tellGold = (m, a = 'state', more = {}) => { const H = m.heist; bcast(m, { t: 'heist', a, round: H.round, crew: H.crew, bank: H.bank, exit: H.exit, gold: H.gold ? { k: H.gold.k, p: H.gold.p.map((v) => +v.toFixed(2)), by: H.gold.by, home: H.gold.home } : null, ...more }); };
+function heistPlaces(m, l) {
+  const H = m.heist; if (H.bank) return;
+  H.bank = l[0]; H.spots = l.slice(1); newExit(m); newGold(m); tellGold(m);
+}
+function newExit(m) {
+  const H = m.heist, far = (s) => Math.hypot(s[0] - H.bank[0], s[1] - H.bank[1]), l = H.spots.filter((s) => !H.exit || Math.hypot(s[0] - H.exit[0], s[1] - H.exit[1]) > 90), L = l.length ? l : H.spots;
+  const good = L.filter((s) => far(s) > 125); H.exit = good.length ? pickOf(good) : [...L].sort((a, b) => far(b) - far(a))[0];
+}
+function newGold(m) { const H = m.heist; H.gold = { k: ++H.k, p: [...H.bank], by: null, home: true, t: 0 }; }
+function dropGold(m, p) { const g = m.heist && m.heist.gold; if (!g || g.by !== p.id) return false; g.by = null; g.p = [p.p[0], p.p[2]]; g.t = 0; return true; }
+function tickHeist(m, dt) {
+  const H = m.heist; H.age += dt;
+  if (!H.bank) { if (H.age > 12) heistPlaces(m, [[m.arena.x, m.arena.z], ...Array.from({ length: 12 }, (_, i) => [m.arena.x + Math.sin(i * 0.52) * 160, m.arena.z + Math.cos(i * 0.52) * 160])]); return; }
+  if (!H.gold) { H.nextIn -= dt; if (H.nextIn <= 0) { newExit(m); newGold(m); tellGold(m, 'new'); } }
+  const g = H.gold; if (!g) return;
+  if (!g.by) {
+    // lying about for too long: it goes back to the bank
+    if (!g.home) { g.t += dt; if (g.t > 30) { newGold(m); tellGold(m, 'back', { id: null }); } }
+    return;
+  }
+  const p = m.players.get(g.by);
+  if (!p || !p.alive || p.gone) { g.by = null; if (p) g.p = [p.p[0], p.p[2]]; g.t = 0; tellGold(m); return; }
+  g.p = [p.p[0], p.p[2]];
+  if (p.team === H.crew) {
+    if (Math.hypot(g.p[0] - H.exit[0], g.p[1] - H.exit[1]) > 8.5) return;
+    m.score[H.crew]++; p.golds = (p.golds || 0) + 1; H.gold = null; H.nextIn = 6;
+    tellGold(m, 'out', { id: p.id }); tellScore(m);
+    if (H.round === 2 && m.score[H.crew] > m.score[1 - H.crew]) finish(m, H.crew); // (nobody can catch up any more)
+  } else if (Math.hypot(g.p[0] - H.bank[0], g.p[1] - H.bank[1]) < 8.5) { p.saves = (p.saves || 0) + 1; newGold(m); tellGold(m, 'back', { id: p.id }); }
+}
+/** The first round is over: the sides swap, everybody starts again from the bank. */
+function swapSides(m) {
+  const H = m.heist; H.round = 2; H.crew = 1 - H.crew; m.left = m.M.time; m.kicks = [];
+  if (H.bank) { newExit(m); newGold(m); }
+  tellGold(m, 'swap');
+  for (const p of m.players.values()) if (!p.gone) comeBack(m, p, true);
+  tellScore(m);
+}
+
+// ---- Crazy Day with chickens: they look harmless
+const BIRDS = 16, BIRD_R = 6.5;
+const tellBirds = (m, more = {}) => bcast(m, { t: 'birds', l: m.birds.l, ...more });
+function newBird(m) { const B = m.birds, free = B.spots.filter((s) => !B.l.some((b) => Math.hypot(b[1] - s[0], b[2] - s[1]) < 7)); const s = pickOf(free.length ? free : B.spots); B.l.push([++B.k, s[0], s[1]]); }
+function boomBird(m, k, by) {
+  const B = m.birds, i = B.l.findIndex((b) => b[0] === k); if (i < 0) return;
+  const [, x, z] = B.l.splice(i, 1)[0];
+  bcast(m, { t: 'birds', boom: k, by: by.id });
+  setTimeout(() => { if (!m.over) { newBird(m); tellBirds(m); } }, 5000);
+  for (const q of [...m.players.values()]) {
+    if (!q.alive || friends(m, by, q)) continue;
+    const d = Math.hypot(q.p[0] - x, q.p[2] - z); if (d > BIRD_R + 1.5) continue;
+    applyDamage(m, q, Math.round(105 * (1 - 0.6 * Math.min(1, d / BIRD_R)) * (q === by ? 0.35 : 1)), q === by ? null : by, 'chicken'); if (m.over) return;
+  }
+}
+
 // ---- sharing a car: throwing somebody out
 function tickKicks(m) {
   const t = now();
@@ -483,6 +556,7 @@ function tickKicks(m) {
     const a = m.players.get(k.by), b = m.players.get(k.id);
     if (!a || !b || !a.alive || !b.alive || cabOf(a) < 0 || cabOf(a) !== cabOf(b)) continue;
     b.kicked = { by: a.id, t };
+    if (m.heist && m.heist.gold && m.heist.gold.by === b.id) { m.heist.gold.by = a.id; tellGold(m, 'steal', { id: a.id, from: b.id }); } // (the gold stays in the car)
     bcast(m, { t: 'kick', a: 'out', by: a.id, id: b.id });
   }
 }
@@ -568,7 +642,7 @@ function applyDamage(m, target, dmg, by, why) {
   target.sh -= fromShield;
   target.hp -= dmg - fromShield;
   bcast(m, { t: 'hit', target: target.id, by: by ? by.id : null, hp: Math.max(0, Math.round(target.hp)), sh: Math.round(target.sh), dmg, z: why === 'claw' ? 1 : why === 'boss' ? 2 : undefined });
-  if (target.hp <= 0) killPlayer(m, target, by, by ? undefined : why || 'self');
+  if (target.hp <= 0) killPlayer(m, target, by, by && why !== 'chicken' ? undefined : why || 'self');
 }
 
 // JUGGERNAUT armour (same numbers as the game): bullets only hurt through the broken visor or where a part's armour is gone
@@ -631,10 +705,10 @@ function onShot(c, m, msg) {
     if (same) { best = 0; bestHead = 0; along = 1; }
     const tol = 1.4 + w.spread * along * 1.5; // allow pellet / bloom spread
     if (best > tol || along > w.range + 3) continue;
-    const head = !!h.head && bestHead < 0.9 + w.spread * along;
+    const head = !!h.head && bestHead < (m.rule === 'heads' ? 1.7 : 0.9) + w.spread * along;
     const falloff = along > w.range * 0.6 ? 0.75 : 1;
     const sharp = (CHARS[me.skin] || {}).perk === 'sharp' ? 1.25 : 1;
-    let dmg = m.mode === 'oitc' && !me.jugg ? 999 : Math.round(w.damage * (head ? w.headMult * sharp : 1) * falloff * me.mul);
+    let dmg = (m.mode === 'oitc' && !me.jugg) || m.rule === 'golden' ? 999 : Math.round((m.rule === 'road' ? 0.35 : 1) * w.damage * (head ? w.headMult * sharp : 1) * falloff * me.mul);
     if (target.jugg) dmg = juggAbsorb(m, target, h.z, dmg);
     if (dmg > 0) dmgBy.set(target, (dmgBy.get(target) || 0) + dmg);
   }
@@ -651,13 +725,15 @@ function tickMatch(m, dt) {
   if (m.boss && m.mode === 'br' && (now() - m.boss.since > 150e3 || (m.storm.state !== 'wait' && m.storm.r < 45))) { m.boss = null; bcast(m, { t: 'boss', a: 'leave' }); }
   if (m.kicks.length) tickKicks(m);
   if (m.trust) { tickTrust(m, dt); if (m.over) return; }
+  if (m.heist) { tickHeist(m, dt); if (m.over) return; }
   if (m.mode === 'surv') { tickSurvival(m, dt); if (m.over) return; }
   else if (m.M) {
     m.left -= dt; m.secT -= dt;
     for (const p of m.players.values()) if (!p.alive && p.back && !p.gone && now() >= p.back) comeBack(m, p);
     if (m.secT <= 0) { m.secT = 1; tellScore(m); }
     if (m.left <= 0) {
-      if (m.mode === 'tdm') return finish(m, m.score[0] === m.score[1] ? null : m.score[0] > m.score[1] ? 0 : 1);
+      if (m.heist && m.heist.round === 1) return swapSides(m);
+      if (m.M.teams) return finish(m, m.score[0] === m.score[1] ? null : m.score[0] > m.score[1] ? 0 : 1);
       if (m.trust) return finish(m, 'traitor'); // out of time
       const l = [...m.players.values()].filter((p) => !p.gone).sort((a, b) => (m.mode === 'gun' ? b.lv - a.lv : b.lives - a.lives) || b.kills - a.kills);
       return finish(m, l[0] ? l[0].team : null);
@@ -717,6 +793,7 @@ function leaveMatch(c) {
   if (!p || p.gone) return;
   p.gone = true;
   if (m.trust && p.alive) { p.alive = false; if (letCrateGo(m, p)) tellCrates(m); trustEnd(m); }
+  if (m.heist && dropGold(m, p)) tellGold(m);
   if (m.M) { p.alive = false; p.back = 0; bcast(m, { t: 'leave', id: c.id }, c.id); if (humans(m).length && m.mode === 'surv' && !humans(m).some((q) => q.alive)) finish(m, null); if (m.mode === 'oitc') { const l = [...m.players.values()].filter((q) => !q.out && !q.gone); if (l.length <= 1) finish(m, l[0] ? l[0].team : null); } shareBots(m); return; }
   if (p.alive) {
     bcast(m, { t: 'leave', id: c.id }, c.id);
@@ -737,7 +814,7 @@ function onMessage(c, raw) {
   if (msg.as) {
     // something a bot does: only its host's game may say so
     const m = matches.get(c.matchId), b = m && m.players.get(msg.as);
-    if (!b || !b.bot || b.host !== c.id || !['shot', 'proj', 'blast', 'phit', 'loot', 'heal', 'build', 'fall', 'bdmg', 'door', 'crate', 'kick', 'cdmg', 'wreck', 'prop'].includes(msg.t)) return;
+    if (!b || !b.bot || b.host !== c.id || !['shot', 'proj', 'blast', 'phit', 'loot', 'heal', 'build', 'fall', 'bdmg', 'door', 'crate', 'kick', 'cdmg', 'wreck', 'prop', 'gold', 'bird', 'carhit', 'crash', 'park', 'settle'].includes(msg.t)) return;
     c = b.cx;
   }
 
@@ -752,7 +829,7 @@ function onMessage(c, raw) {
       c.pet = /^pet_[a-z0-9_]{2,24}$/.test(msg.pet) ? msg.pet : undefined;
       c.pid = pidOf(msg.vid);
       c.banner = /^banner_[a-z0-9_]{2,24}$/.test(msg.banner) ? msg.banner : undefined;
-      send(c, { t: 'welcome', id: c.id, online: clients.size, teams: true, modes: true, trust: true, voice: true });
+      send(c, { t: 'welcome', id: c.id, online: clients.size, teams: true, modes: true, trust: true, voice: true, heist: true });
       break;
     case 'queue':
       // solo, or one player looking for teammates (`size` 2, 3 or 4)
@@ -828,6 +905,12 @@ function onMessage(c, raw) {
         if (WEAPONS[q[6]]) p.w = q[6];
         p.c = q[7] ? 1 : 0;
         // riding along in somebody's car
+        // at the wheel (Getaway, Crazy Day on wheels)
+        const wheel = Number.isInteger(q[8]) && q[8] >= 0 && q[8] < 5000 && q[9] === 0 && isNum(q[10]) && isNum(q[11]) && !m.wrecks.has(q[8]) ? q[8] : -1;
+        if (wheel >= 0) {
+          if (p.v !== wheel && [...m.players.values()].some((o) => o !== p && o.alive && o.v === wheel)) { p.v = -1; send(c, { t: 'cardeny', i: wheel, id: p.id }); }
+          else { p.v = wheel; p.vy = q[10]; p.vs = Math.max(-10, Math.min(40, q[11])); p.vf = isNum(q[12]) ? Math.max(0, Math.min(1, q[12])) : undefined; p.vq = Array.isArray(q[13]) && q[13].length === 3 && q[13].every(isNum) ? q[13].map((k) => Math.max(-3.2, Math.min(3.2, k))) : undefined; p.vb = q[14] & 3; p.lastV = wheel; p.lastVT = t; }
+        } else p.v = -1;
         const cab = Number.isInteger(q[8]) && q[8] >= 0 && q[8] < 5000 && [1, 2, 3].includes(q[9]) && !m.wrecks.has(q[8]) ? q[8] : -1;
         if (cab >= 0 && (p.sv !== cab || p.ss !== q[9]) && [...m.players.values()].some((o) => o !== p && o.alive && o.sv === cab && o.ss === q[9])) { p.sv = -1; send(c, { t: 'seatdeny', i: cab, id: p.id }); } else { p.sv = cab; p.ss = cab >= 0 ? q[9] : 0; }
         p.hist.push({ t, p: p.p }); while (p.hist.length > 1 && t - p.hist[0].t > 1000) p.hist.shift();
@@ -837,9 +920,25 @@ function onMessage(c, raw) {
     case 'tspots': {
       // Trust Nobody: where the roads are (the game knows the map, the server doesn't). The first list counts
       const m = matches.get(c.matchId);
-      if (!m || !m.trust || m.trust.hub || !Array.isArray(msg.l) || msg.l.length < 5 || msg.l.length > 40) return;
+      if (!m || !(m.trust ? !m.trust.hub : m.heist ? !m.heist.bank : m.birds && !m.birds.spots) || !Array.isArray(msg.l) || msg.l.length < 5 || msg.l.length > 40) return;
       const l = msg.l.filter((s) => Array.isArray(s) && s.length === 2 && s.every(isNum) && Math.hypot(s[0] - m.arena.x, s[1] - m.arena.z) < m.arena.r - 4);
-      if (l.length >= 5) trustPlaces(m, l);
+      if (l.length < 5) return;
+      if (m.trust) trustPlaces(m, l); else if (m.heist) heistPlaces(m, l); else { m.birds.spots = l; for (let i = 0; i < Math.min(BIRDS, l.length); i++) newBird(m); tellBirds(m); }
+      break;
+    }
+    case 'gold': {
+      const m = matches.get(c.matchId), p = m && m.players.get(c.id), g = m && m.heist && m.heist.gold;
+      if (!p || !p.alive || !g || m.over) return;
+      if (msg.a === 'take') {
+        if (g.by || (g.home && p.team !== m.heist.crew) || Math.hypot(g.p[0] - p.p[0], g.p[1] - p.p[2]) > 7 || t - (p.goldT || 0) < 700) return;
+        g.by = p.id; const first = g.home; g.home = false; tellGold(m, first ? 'grab' : 'state', { id: p.id });
+      } else if (msg.a === 'drop' && dropGold(m, p)) { p.goldT = t; tellGold(m); }
+      break;
+    }
+    case 'bird': {
+      const m = matches.get(c.matchId), p = m && m.players.get(c.id), b = m && m.birds && m.birds.l.find((q) => q[0] === msg.k);
+      if (!p || !p.alive || !b || m.over || Math.hypot(b[1] - p.p[0], b[2] - p.p[2]) > 130 || t - (p.birdT || 0) < 80) return;
+      p.birdT = t; boomBird(m, msg.k, p);
       break;
     }
     case 'crate': {
@@ -1053,7 +1152,7 @@ function onMessage(c, raw) {
       if (Math.hypot(target.p[0] - me.p[0], target.p[2] - me.p[2]) > 5) return;
       if (t - (me.carHits.get(target.id) || 0) < 700) return;
       me.carHits.set(target.id, t);
-      const dmg = Math.min(90, Math.round(Math.max(0, Math.min(32, msg.s)) * 3.2));
+      const dmg = m.rule === 'road' ? Math.round(Math.max(0, Math.min(32, msg.s)) * 16) : Math.min(90, Math.round(Math.max(0, Math.min(32, msg.s)) * 3.2)); // (Road Rage: a car is the weapon)
       if (dmg > 0) {
         // thrown along the car's path and off to the side they were on
         const s = Math.min(32, Math.abs(msg.s)), rx = target.p[0] - me.p[0], rz = target.p[2] - me.p[2], rl = Math.hypot(rx, rz) || 1;
