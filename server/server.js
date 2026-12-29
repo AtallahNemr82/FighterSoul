@@ -3,7 +3,7 @@
 // and validates every shot so players can't simply send "I killed everyone".
 'use strict';
 
-const VERSION = '3.73'; // shown on /health, so you can see which version is really running
+const VERSION = '3.79'; // shown on /health, so you can see which version is really running
 
 //#core-begin  (everything up to #core-end also runs INSIDE the game, for playing without internet: tools/make-core.mjs copies it)
 function createGame(WEAPONS, CHARS, cfg) {
@@ -248,7 +248,7 @@ function startMatch(teams, size = 1, mode = 'br', room = null) {
     if (!c.bot) { c.state = 'match'; c.matchId = id; }
     const C = CHARS[c.skin] || CHARS.kade;
     players.set(cid, {
-      id: cid, bot: !!c.bot, skill: c.skill, host: null, mul: c.bot ? 0.36 + c.skill * 0.36 : 1, team: T.k, name: c.name, skin: c.skin, look: c.look, nameFx: c.nameFx, banner: c.banner, crown: c.crown, pet: c.pet, p, yaw: a + Math.PI, pitch: 0, w: c.weapon,
+      id: cid, bot: !!c.bot, skill: c.skill, host: null, mul: c.bot ? 0.36 + c.skill * 0.36 : 1, team: T.k, name: c.name, skin: c.skin, look: c.look, nameFx: c.nameFx, banner: c.banner, crown: c.crown, pet: c.pet, pick: c.pick, p, yaw: a + Math.PI, pitch: 0, w: c.weapon,
       hp: C.hp, sh: C.perk === 'shield' ? 100 : 50, alive: true, perk: C.perk, lastHurt: 0, kills: 0, deaths: 0, place: 0, lv: 0, lives: M && M.lives ? M.lives : 0,
       allowed: c.bot ? EVERY : new Set([c.weapon, C.weapon, 'shotgun', 'rifle', 'pistol', 'pickaxe'].filter((w) => WEAPONS[w] && w !== 'minigun' && ['hitscan', 'laser', 'melee'].includes(WEAPONS[w].type)).concat(C.perk === 'grenadier' ? ['frag'] : [])), // the minigun comes only with the Juggernaut suit
       maxHp: C.hp, maxSh: 100, jugg: null, v: -1, sv: -1, ss: 0, vy: 0, vs: 0, carHits: new Map(), lastHeal: 0, lastBlast: 0, lastPhit: 0,
@@ -276,7 +276,7 @@ function startMatch(teams, size = 1, mode = 'br', room = null) {
   const startMsg = {
     room: m.room || undefined, map: map || undefined, only: m.only || undefined, prep: m.hide ? m.hide.prep : undefined,
     t: 'start', matchId: id, seed, biome: m.biome, mapSize, structures: 0, size, mode, rule, crew: mode === 'heist' ? crew : undefined, arena: m.arena || undefined, goal: M ? (mode === 'gun' ? LADDER.length : M.goal) : undefined, ladder: mode === 'gun' ? LADDER : undefined, lives: M ? M.lives : undefined, bots: bn,
-    players: [...players.values()].map((p) => ({ id: p.id, team: p.team, name: p.name, skin: p.skin, look: p.look, nameFx: p.nameFx, banner: p.banner, crown: p.crown, pet: p.pet, pid: p.bot ? undefined : (info.get(p.id) || {}).pid, bot: p.bot || undefined, skill: p.skill, host: p.host || undefined, spawn: p.p, w: p.bot ? p.w : undefined })),
+    players: [...players.values()].map((p) => ({ id: p.id, team: p.team, name: p.name, skin: p.skin, look: p.look, nameFx: p.nameFx, banner: p.banner, crown: p.crown, pet: p.pet, pick: p.pick, pid: p.bot ? undefined : (info.get(p.id) || {}).pid, bot: p.bot || undefined, skill: p.skill, host: p.host || undefined, spawn: p.p, w: p.bot ? p.w : undefined })),
   };
   if (mode === 'trust') m.trust = makeTrust(m);
   if (mode === 'heist') m.heist = { round: 1, crew, bank: null, exit: null, spots: [], gold: null, k: 0, nextIn: 0, age: 0 };
@@ -1087,6 +1087,7 @@ function onMessage(c, raw) {
       c.nameFx = /^name_[a-z0-9_]{2,24}$/.test(msg.nameFx) ? msg.nameFx : undefined;
       c.crown = Number.isInteger(msg.crown) && msg.crown > 0 ? Math.min(999, msg.crown) : undefined; // wearing the Victory Crown: wins in a row
       c.pet = /^pet_[a-z0-9_]{2,24}$/.test(msg.pet) ? msg.pet : undefined;
+      c.pick = /^pick_[a-z0-9_]{2,24}$/.test(msg.pick) ? msg.pick : undefined;
       c.pid = pidOf(msg.vid);
       c.banner = /^banner_[a-z0-9_]{2,24}$/.test(msg.banner) ? msg.banner : undefined;
       send(c, { t: 'welcome', id: c.id, online: clients.size, teams: true, modes: true, trust: true, voice: true, heist: true, rooms: true, shop: !!cfg.sign });
