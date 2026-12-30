@@ -3,7 +3,7 @@
 // and validates every shot so players can't simply send "I killed everyone".
 'use strict';
 
-const VERSION = '3.82'; // shown on /health, so you can see which version is really running
+const VERSION = '3.87'; // shown on /health, so you can see which version is really running
 
 //#core-begin  (everything up to #core-end also runs INSIDE the game, for playing without internet: tools/make-core.mjs copies it)
 function createGame(WEAPONS, CHARS, cfg) {
@@ -57,7 +57,7 @@ const MODES = {
   // party games: nobody gets hurt, a swing only pushes
   lava: { total: 8, time: 150, party: 6, as: 'party', game: 'lava' }, // The Floor Is Lava: it rises, the last one standing wins
   blocks: { total: 8, time: 240, party: 6, as: 'party', game: 'blocks' }, // Colour Blocks: stand on the colour that is called, the others fall
-  race: { total: 8, time: 170, party: 6, as: 'party', game: 'race' }, // Obstacle Race
+  race: { total: 8, half: 122, r: 400, time: 480, party: 6, as: 'party', game: 'race' }, // Obstacle Race
   tag: { total: 8, time: 200, party: 6, as: 'party', game: 'tag' }, // Hot Potato: pass the bomb on before it goes off
   soccer: { teams: 2, total: 6, goal: 5, time: 180, party: 3, as: 'party', game: 'soccer' }, // Car Soccer, three against three
   season: { teams: 2, total: 12, goal: 30, time: 240, back: 2, party: 6, as: 'tdm', only: 'blaster' }, // snowballs, eggs, water balloons, pumpkins: whatever the time of year brings
@@ -236,7 +236,7 @@ function startMatch(teams, size = 1, mode = 'br', room = null) {
   const arena = map ? [hashOf(map) % 1e9, BIOMES[map.charCodeAt(3) - 97] || 'meadow', 0, 0] : M ? pickOf((cfg.ARENAS || ARENAS).filter((q, i, l) => !season || q[1] === SEASON_LOOK[season] || !l.some((x) => x[1] === SEASON_LOOK[season]))) : null;
   // half-width in metres, in whole 100 m map blocks: 2 players = 800 m across, 24+ players = 1.8 km (20 x the old area).
   // With bots a match is smaller, so there is always somebody to fight.
-  const mapSize = map ? MAP_HALF : M ? ARENA_SIZE : FILL_ && real.length < 30 ? 400 : Math.min(900, 50 * Math.round((4.47 * (80 + n * 5)) / 50));
+  const mapSize = map ? (M && M.half) || MAP_HALF : M ? ARENA_SIZE : FILL_ && real.length < 30 ? 400 : Math.min(900, 50 * Math.round((4.47 * (80 + n * 5)) / 50));
   // where people start: a ring that grows with the lobby, so two friends can find each other on a map this big
   const ring = M ? (M.coop ? 5 : mode === 'trust' ? 7 : map ? 32 : ARENA_R * 0.72) : Math.min(mapSize * 0.7, 42 + 10 * n);
   const space = Math.max(0, mapSize - ring - 40);
@@ -838,12 +838,12 @@ const lavaAt = (t) => (t < 4 ? -0.6 : t < 52 ? -0.6 + (t - 4) * 0.1125 : Math.mi
 /** Colour Blocks: how long you get in round n, how long the other blocks are away, the break after it, and how high they are. */
 const BLOCKS = { high: 9, away: 2.6, rest: 1.3 };
 const blockTime = (n) => Math.max(1.9, 6.2 - n * 0.27);
-const RACE = [[-30, -2], [-30, 20], [-30, 42], [0, 42], [0, 2], [0, -22], [0, -42], [30, -42], [30, -20], [30, 21], [30, 43]];
+const RACE = [[-70,-25.4,3],[-70,25.4,3],[-70,87.7,3],[-13,87.7,15],[-13,23.3,15],[-13,-31.9,15],[-13,-65.2,22.5],[-13,-102.2,22.5],[35.5,-102.2,37.5],[35.5,-61.9,37.5],[35.5,-0.1,37.5],[35.5,80.2,37.5],[35.5,111.1,37.5],[88,111.1,21.5],[88,62.6,21.5],[88,0.9,26.5],[88,-54.1,35.6],[88,-78.1,35.6]]; // x, z, height (printed by app/tools/race-flags.ts)
 const PITCH = { x: 26, z: 38, goal: 7, high: 5.2, deep: 5, r: 1.9 };
 /** Where the players of a party game start. */
 function partySpot(game, i, team, n) {
   if (game === 'soccer') return { p: [[-9, 0, 9][n % 3], 0, team ? 22 : -22], yaw: team ? Math.PI : 0 };
-  if (game === 'race') return { p: [-34.2 + (i % 4) * 2.8, 3, -44 + Math.floor(i / 4) * 2.6], yaw: 0 };
+  if (game === 'race') return { p: [-74.2 + (i % 4) * 2.8, 3, -90 + Math.floor(i / 4) * 2.6], yaw: 0 };
   const a = (i / 8) * Math.PI * 2, r = game === 'lava' ? 18.5 : game === 'blocks' ? 9 : 15; return { p: [Math.sin(a) * r, game === 'blocks' ? BLOCKS.high : 0, Math.cos(a) * r], yaw: a + Math.PI };
 }
 function startParty(m, game, ids) {
@@ -885,7 +885,7 @@ function tickParty(m, dt) {
     }
   }
   if (G.game === 'race') {
-    const run = all.filter((p) => !p.pgDone); if (G.done && ((G.endIn += dt) > 32 || !run.length || (!run.some((p) => !p.bot) && (G.done >= 3 || G.endIn > 8)))) return partyRace(m, all);
+    const run = all.filter((p) => !p.pgDone); if (G.done && ((G.endIn += dt) > 120 || !run.length || (!run.some((p) => !p.bot) && (G.done >= 3 || G.endIn > 8)))) return partyRace(m, all);
   }
   if (G.game === 'soccer') { tickBall(m, dt, all); if (m.over) return; }
   // no real person left in it: nobody has to wait for the bots to sort it out
@@ -929,7 +929,7 @@ function onPartyGame(m, p, msg, t) {
     const q = m.players.get(msg.id); if (G.game === 'soccer' || !q || q === p || !q.alive || t - (p.pushT || 0) < 550) return; const dx = q.p[0] - p.p[0], dz = q.p[2] - p.p[2], d = Math.hypot(dx, dz); if (d > 3.6 || Math.abs(q.p[1] - p.p[1]) > 2) return;
     p.pushT = t; bcast(m, { t: 'pg', a: 'push', by: p.id, id: q.id, d: [+(dx / (d || 1)).toFixed(3), +(dz / (d || 1)).toFixed(3)] });
   } else if (msg.a === 'fell' && G.game === 'race') p.warp = t + 2500;
-  else if (msg.a === 'cp' && G.game === 'race' && !p.pgDone && msg.n === p.cp + 1 && RACE[msg.n] && Math.hypot(p.p[0] - RACE[msg.n][0], p.p[2] - RACE[msg.n][1]) < 11 && t - (p.cpT || 0) > 900) {
+  else if (msg.a === 'cp' && G.game === 'race' && !p.pgDone && msg.n === p.cp + 1 && RACE[msg.n] && Math.hypot(p.p[0] - RACE[msg.n][0], p.p[2] - RACE[msg.n][1]) < 11 && Math.abs(p.p[1] - RACE[msg.n][2]) < 6 && t - (p.cpT || 0) > 900) {
     p.cp = msg.n; p.cpT = t; if (p.cp === RACE.length - 1) { p.pgDone = ++G.done; p.kills = Math.round(G.t); } bcast(m, { t: 'pg', a: 'cp', id: p.id, n: p.cp, done: p.pgDone, s: p.pgDone ? +G.t.toFixed(1) : undefined });
   }
 }
