@@ -14,7 +14,7 @@ if (fs.existsSync(charCopy)) assert.deepStrictEqual(require('./characters.json')
 if (fs.existsSync(appCopy)) assert.deepStrictEqual(JSON.parse(a), JSON.parse(fs.readFileSync(appCopy, 'utf8')), 'weapons.json differs from app copy');
 
 const PORT = 18080;
-const srv = spawn(process.execPath, [path.join(__dirname, 'server.js')], { env: { ...process.env, PORT, COUNTDOWN: '1', TEAM_WAIT: '2', BOTS: '0' }, stdio: 'inherit' });
+const srv = spawn(process.execPath, [path.join(__dirname, 'server.js')], { env: { ...process.env, PORT, COUNTDOWN: '1', TEAM_WAIT: '2', BOTS: '0', HOLD: '0' }, stdio: 'inherit' });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function player(name, weapon) {

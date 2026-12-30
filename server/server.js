@@ -3,10 +3,11 @@
 // and validates every shot so players can't simply send "I killed everyone".
 'use strict';
 
-const VERSION = '3.90'; // shown on /health, so you can see which version is really running
+const VERSION = '3.92'; // shown on /health, so you can see which version is really running
 
 //#core-begin  (everything up to #core-end also runs INSIDE the game, for playing without internet: tools/make-core.mjs copies it)
 function createGame(WEAPONS, CHARS, cfg) {
+WEAPONS = Object.assign(Object.create(null), WEAPONS); CHARS = Object.assign(Object.create(null), CHARS); // (so that '__proto__' and the like are nobody's name)
 const FILL = cfg.FILL ?? 20; // battle royale: empty places are filled with bots up to this many fighters (0 = no bots)
 const MIN_PLAYERS = cfg.MIN_PLAYERS ?? (FILL ? 1 : 2);
 const MAX_PLAYERS = cfg.MAX_PLAYERS ?? 100;
@@ -24,8 +25,15 @@ const matches = new Map();
 
 // ------------------------------------------------------------------ helpers
 const now = () => Date.now();
+// what somebody has to hear even if their line was gone for a moment is numbered and kept for a while; the rest is forgotten
+const FLEETING = new Set(['shot', 'proj', 'horn', 'vc', 'bs', 'queue', 'zgrab', 'welcome']), HOLD = (cfg.hold || 0) * 1000;
 const send = (c, msg) => {
-  if (c && c.ws && c.ws.readyState === 1) c.ws.send(JSON.stringify(msg));
+  if (!c || !c.ws) return; let j = JSON.stringify(msg);
+  if (c.log && c.state === 'match' && !FLEETING.has(msg.t)) {
+    const t = now(); j = j.slice(0, -1) + ',"q":' + ++c.said + '}'; c.log.push({ n: c.said, t, j });
+    if (c.log.length > 6000 || t - c.log[0].t > HOLD + 45000) c.log.splice(0, Math.max(1, c.log.findIndex((l) => t - l.t < HOLD + 40000)));
+  }
+  if (c.ws.readyState === 1) c.ws.send(j);
 };
 const isNum = (v) => typeof v === 'number' && Number.isFinite(v);
 const isVec = (v) => Array.isArray(v) && v.length === 3 && v.every(isNum);
@@ -46,6 +54,7 @@ function pointRayDist(p, o, d) {
  * time: seconds; back: seconds until you're back in; lives: how often.
  */
 const MODES = {
+  __proto__: null,
   tdm: { teams: 2, total: 12, goal: 50, time: 300, back: 3 },
   gun: { total: 10, time: 420, back: 2.5 },
   oitc: { total: 8, time: 420, back: 3.5, lives: 5 },
@@ -598,7 +607,7 @@ const pals = (m, a, b) => !!m.room || (!!a.party && a.party === b.party);
 const farVoice = (m, me, p, a, b) => m.over || (m.size > 1 && me.team === p.team && !m.trust) || (!m.trust && (pals(m, a, b) || humans(m).length <= 4));
 /** Who has voice on in this match, who of them you hear from anywhere, and who has it off (only people who have it on themselves are told). */
 function tellVoices(m) {
-  const all = humans(m), on = all.filter((p) => { const c = clients.get(p.id); return c.vOn && !banned(c); }), l = on.map((p) => p.id);
+  const all = humans(m), on = all.filter((p) => { const c = clients.get(p.id); return c.vOn && !c.lost && !banned(c); }), l = on.map((p) => p.id);
   for (const p of all) { const c = clients.get(p.id); if (c.vOn) send(c, { t: 'vwho', l, f: on.filter((q) => q !== p && farVoice(m, p, q, c, clients.get(q.id))).map((q) => q.id), o: all.filter((q) => !on.includes(q)).map((q) => q.id) }); }
 }
 function onVoice(c, msg, t) {
@@ -1216,6 +1225,7 @@ function onMessage(c, raw) {
 
   switch (msg.t) {
     case 'hello':
+      if (HOLD && msg.back && typeof msg.back === 'object' && comeOnline(c, msg.back)) break;
       c.name = clean(msg.name, 16);
       c.skin = SKINS.includes(msg.skin) ? msg.skin : 'kade';
       c.weapon = WEAPONS[msg.weapon] && msg.weapon !== 'minigun' ? msg.weapon : 'pistol';
@@ -1227,7 +1237,7 @@ function onMessage(c, raw) {
       c.pick = /^pick_[a-z0-9_]{2,24}$/.test(msg.pick) ? msg.pick : undefined;
       c.pid = pidOf(msg.vid);
       c.banner = /^banner_[a-z0-9_]{2,24}$/.test(msg.banner) ? msg.banner : undefined;
-      send(c, { t: 'welcome', id: c.id, online: clients.size, teams: true, modes: true, trust: true, voice: true, heist: true, rooms: true, party: true, blocks: true, shop: !!cfg.sign });
+      send(c, { t: 'welcome', id: c.id, online: clients.size, teams: true, modes: true, trust: true, voice: true, heist: true, rooms: true, party: true, blocks: true, shop: !!cfg.sign, key: c.key });
       loadRank(c, msg.rank);
       break;
     case 'queue':
@@ -1749,9 +1759,27 @@ function onMessage(c, raw) {
 
 // ------------------------------------------------------------------ connections (real ones, or the game itself when there's no internet)
 function connect(ws) {
-  const c = { id: 'p' + nextId++, ws, state: 'lobby', name: '', skin: 'kade', weapon: 'pistol', matchId: null, windowStart: now(), count: 0, alive: true };
+  const c = { id: 'p' + nextId++, ws, state: 'lobby', name: '', skin: 'kade', weapon: 'pistol', matchId: null, windowStart: now(), count: 0, alive: true, lost: 0 };
+  if (HOLD) { c.key = cfg.secret(); c.log = []; c.said = 0; }
   clients.set(c.id, c);
   return c;
+}
+/** The line is gone. In a match their place is kept for a while: perhaps they only went through a tunnel, or answered a message. */
+function drop(c) {
+  const m = c.state === 'match' && matches.get(c.matchId), p = m && m.players.get(c.id);
+  if (!HOLD || !p || p.gone || m.over) return disconnect(c);
+  if (!c.lost) { c.lost = now(); bcast(m, { t: 'away', id: c.id, on: 1 }, c.id); tellVoices(m); }
+}
+/** …and here they are again, on a new line: everything they missed, in order. */
+function comeOnline(c, back) {
+  const o = typeof back.id === 'string' ? clients.get(back.id) : null, n = Number.isInteger(back.n) ? back.n : -1;
+  if (!o || o === c || typeof back.key !== 'string' || o.key !== back.key || !o.matchId || (o.log.length ? o.log[0].n > n + 1 : o.said !== n)) return false;
+  const was = o.ws, t = now(); clients.delete(c.id); c.became = o; o.ws = c.ws; o.alive = true; const away = o.lost; o.lost = 0; if (was && was !== o.ws && was.terminate) try { was.terminate(); } catch { /* it's gone already */ }
+  o.ws.send(JSON.stringify({ t: 'welcome', id: o.id, key: o.key, back: 1 }));
+  for (const l of o.log) if (l.n > n) o.ws.send(l.j.slice(0, -1) + ',"late":' + ((t - l.t) / 1000).toFixed(1) + '}');
+  o.ws.send('{"t":"caught"}');
+  const m = matches.get(o.matchId); if (m && away) { bcast(m, { t: 'away', id: o.id, on: 0 }, o.id); tellVoices(m); }
+  return true;
 }
 function disconnect(c) {
   if (c.state === 'match') leaveMatch(c);
@@ -1763,12 +1791,12 @@ function disconnect(c) {
 }
 let last = now();
 return {
-  clients, matches, connect, disconnect, message: onMessage,
+  clients, matches, connect, disconnect, drop, message: onMessage,
   waiting: () => Object.values(lines).reduce((n, L) => n + heads(L), 0),
   /** 15 times a second */
-  tick() { const t = now(), dt = Math.min(0.5, (t - last) / 1000); last = t; for (const m of [...matches.values()]) tickMatch(m, dt); },
+  tick() { const t = now(), dt = Math.min(0.5, (t - last) / 1000); last = t; for (const m of [...matches.values()]) { try { tickMatch(m, dt); } catch (e) { if (!cfg.oops) throw e; cfg.oops(e, 'match ' + m.mode); } } }, // (trouble in one match doesn't stop the others)
   /** once a second */
-  second() { updateQueue(); broadcastQueue(); },
+  second() { for (const c of [...clients.values()]) if (c.lost && now() - c.lost > HOLD) disconnect(c); updateQueue(); broadcastQueue(); },
 };
 }
 //#core-end
@@ -1816,8 +1844,11 @@ setInterval(() => saveData(false), 5000);
 // Render says goodbye before it stops the server: save first
 for (const s of ['SIGTERM', 'SIGINT']) process.on(s, async () => { for (let i = 0; i < 40 && saving; i++) await new Promise((r) => setTimeout(r, 250)); await saveData(true); process.exit(0); });
 loadData();
+/** Something went wrong: say so in the log (not ten thousand times), and carry on. */
+const said = new Map(); function oops(e, where) { const k = String((e && e.stack) || e).split('\n').slice(0, 2).join(' '), n = (said.get(k) || 0) + 1; if (said.size > 200) said.clear(); said.set(k, n); if (n < 4 || n % 1000 === 0) console.error(`[error] ${where}: ${(e && e.stack) || e}${n > 1 ? ` (${n} times)` : ''}`); }
 const game = createGame(require('./weapons.json'), require('./characters.json'), {
   DISASTERS: process.env.DISASTERS !== '0', DIS_T: num('DIS_T', undefined), shop, gone, saveShop: () => { dirty = true; }, block: new Set((process.env.BLOCK_MAPS || '').toUpperCase().split(/[^A-Z]+/).filter(Boolean)), DIS_KIND: process.env.DIS_KIND, PREP: num('PREP', undefined), SEASON: process.env.SEASON || undefined, ranks,
+  hold: num('HOLD', 45), secret: () => require('crypto').randomBytes(12).toString('hex'), oops,
   sign: (s) => require('crypto').createHmac('sha256', RANK_KEY).update(s).digest('hex').slice(0, 24),
   saveRanks: () => { dirty = true; if (process.env.RANK_FILE && !saveT) saveT = setTimeout(() => { saveT = null; try { require('fs').writeFileSync(process.env.RANK_FILE, JSON.stringify([...ranks])); } catch {} }, 5000); },
   FILL, MODE_BOTS: FILL > 0, MIN_PLAYERS: FILL ? 1 : num('MIN_PLAYERS', 2), MAX_PLAYERS: num('MAX_PLAYERS', 100), COUNTDOWN: num('COUNTDOWN', FILL ? 15 : 10), TEAM_WAIT: num('TEAM_WAIT', 40), BOSS: process.env.BOSS !== '0', BOSS_T: num('BOSS_T', undefined), log: (...a) => console.log(...a),
@@ -1835,25 +1866,29 @@ const server = http.createServer((req, res) => {
   res.end();
 });
 
-const wss = new WebSocketServer({ server, maxPayload: 8 * 1024 });
+const wss = new WebSocketServer({ server, maxPayload: 16 * 1024 });
 wss.on('connection', (ws) => {
-  const c = game.connect(ws);
-  ws.on('message', (data) => game.message(c, data.toString()));
-  ws.on('close', () => game.disconnect(c));
-  ws.on('pong', () => { c.alive = true; });
+  let c = game.connect(ws); const who = () => { if (c.became) c = c.became; return c; }; // (somebody whose line was gone carries on as who they were)
+  const safe = (what, f) => { try { f(); } catch (e) { oops(e, what); } };
+  ws.on('message', (data) => safe('message ' + String(data).slice(0, 60), () => game.message(who(), data.toString())));
+  ws.on('close', () => safe('goodbye', () => { if (who().ws === ws) game.drop(c); }));
+  ws.on('error', () => {}); // (nonsense, or far too long: that line is closed, everybody else plays on)
+  ws.on('pong', () => { who().alive = true; });
 });
 setInterval(() => game.tick(), 1000 / 15);
-setInterval(() => game.second(), 1000);
+setInterval(() => { try { game.second(); } catch (e) { oops(e, 'second'); } }, 1000);
+process.on('uncaughtException', (e) => oops(e, 'server')); process.on('unhandledRejection', (e) => oops(e, 'server')); // (a mistake somewhere must never end everybody's match)
 
 // drop dead connections
 setInterval(() => {
   for (const c of clients.values()) {
-    if (!c.alive) { c.ws.terminate(); continue; }
+    if (c.lost) continue; if (!c.alive) { c.ws.terminate(); continue; }
     c.alive = false;
     try { c.ws.ping(); } catch {}
   }
 }, 15000);
 
+server.on('error', (e) => { console.error('[error] could not start: ' + e.message); process.exit(1); });
 server.listen(PORT, () => console.log(`FighterSoul server listening on :${PORT}`));
 
 module.exports = { server };
