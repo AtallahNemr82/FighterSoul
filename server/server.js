@@ -3,7 +3,7 @@
 // and validates every shot so players can't simply send "I killed everyone".
 'use strict';
 
-const VERSION = '3.88'; // shown on /health, so you can see which version is really running
+const VERSION = '3.89'; // shown on /health, so you can see which version is really running
 
 //#core-begin  (everything up to #core-end also runs INSIDE the game, for playing without internet: tools/make-core.mjs copies it)
 function createGame(WEAPONS, CHARS, cfg) {
@@ -891,7 +891,9 @@ function tickParty(m, dt) {
     }
   }
   if (G.game === 'race') {
-    const run = all.filter((p) => !p.pgDone); if (G.done && ((G.endIn += dt) > 120 || !run.length || (!run.some((p) => !p.bot) && (G.done >= 3 || G.endIn > 8)))) return partyRace(m, all);
+    // it goes on for as long as a real person is running. Bots at the finish never stop it; once a real person is there, the others have 3 more minutes (the clock shows it)
+    const run = all.filter((p) => !p.pgDone), real = run.some((p) => !p.bot); if (!G.first && all.some((p) => p.pgDone && !p.bot)) { G.first = true; if (real && m.left > 180) { m.left = 180; tellScore(m); bcast(m, { t: 'pg', a: 'last' }); } }
+    if (G.done && !real) G.endIn += dt; if (G.done && (!run.length || (!real && (G.done >= 3 || G.endIn > 8)))) return partyRace(m, all);
   }
   if (G.game === 'soccer') { tickBall(m, dt, all); if (m.over) return; }
   // no real person left in it: nobody has to wait for the bots to sort it out
