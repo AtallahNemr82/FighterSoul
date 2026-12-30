@@ -30,6 +30,20 @@ function player(name, vid) {
     // crates only by hand
     A.send({ t: 'crate', a: 'take', k: 1 }); await sleep(150); assert(!A.all('trust', (q) => q.a === 'state').length); const g = Array.from({ length: 9 }, (_, i) => [at[0] + (i ? Math.sin(i) * (40 + i * 6) : 0), at[2] + (i ? Math.cos(i) * (40 + i * 6) : 0)]); A.send({ t: 'tspots', l: g }); const st = await A.wait('trust', (q) => q.a === 'state'); assert.strictEqual(st.crates.length, 2); A.send({ t: 'crate', a: 'take', k: st.crates[0].k }); await sleep(200); assert(!A.all('trust', (q) => q.a === 'state' && q.crates.some((c) => c.by)).length); console.log('✓ a crate far away cannot be taken');
     // everybody leaves: the match goes away
-    for (const p of P) p.ws.close(); console.log('ALL VOICE TESTS PASSED');
+    for (const p of P) p.ws.close(); await sleep(300);
+    // friends hear each other from anywhere; strangers only close by, unless there are hardly any real people
+    const far = async (names, begin) => {
+      const Q = names.map((x, i) => player(x, `second${x.toLowerCase()}000000000${i}`)); for (const p of Q) await p.ready; await begin(Q); const st = await Q[0].wait('start'); for (const p of Q) assert.strictEqual((await p.wait('start')).matchId, st.matchId, 'one match');
+      for (const p of Q) p.send({ t: 'vset', on: true }); const v = await Q[0].wait('vwho', (q) => q.l.length === Q.length), ids = Q.map((p) => p.id), at0 = st.players.find((q) => q.id === Q[0].id).spawn;
+      for (const p of Q) p.send({ t: 'state', p: st.players.find((q) => q.id === p.id).spawn, yaw: 0, pitch: 0, w: 'rifle' }); await sleep(200);
+      Q[0].send({ t: 'vc', n: 1, d }); await sleep(200); const got = Q.slice(1).map((p) => p.all('vc').length ? (p.all('vc')[0].f ? 'far' : 'near') : ''), dist = Q.slice(1).map((p) => { const s2 = st.players.find((q) => q.id === p.id).spawn; return Math.round(Math.hypot(s2[0] - at0[0], s2[2] - at0[2])); });
+      return { Q, st, got, dist, v, ids };
+    };
+    const room = (mode) => async (Q) => { Q[0].send({ t: 'room', a: 'create', set: { mode } }); const r = await Q[0].wait('room', (q) => q.code); for (const p of Q.slice(1)) { p.send({ t: 'room', a: 'join', code: r.code }); await p.wait('room', (q) => q.code); } await sleep(100); Q[0].send({ t: 'room', a: 'start' }); };
+    let r = await far(['Fay', 'Gus', 'Hal', 'Ida', 'Jon', 'Kim'], room('br')); assert.deepStrictEqual(r.got, Array(5).fill('far')); assert(r.dist.some((x) => x > 38), 'somebody is far away: ' + r.dist); assert.strictEqual(r.v.f.length, 5); console.log(`✓ an own room: six friends hear each other, ${r.dist.join(', ')} m apart`);
+    r.Q[0].m = r.Q[0].m.filter((q) => q.t !== 'vwho'); r.Q[1].send({ t: 'vset', on: false }); const o = await r.Q[0].wait('vwho', (q) => q.o.length); assert.deepStrictEqual(o.o, [r.ids[1]]); r.Q[2].ws.close(); await r.Q[0].wait('vwho', (q) => q.l.length === 4); console.log('✓ the game knows whose voice chat is off, and who left'); for (const p of r.Q) p.ws.close(); await sleep(200);
+    r = await far(['Lea', 'Max'], async (Q) => { for (const p of Q) p.send({ t: 'queue', size: 1 }); }); assert.deepStrictEqual(r.got, ['far']); console.log(`✓ two strangers and bots: they hear each other, ${r.dist} m apart`); for (const p of r.Q) p.ws.close(); await sleep(200);
+    r = await far(['Ned', 'Oda', 'Pia', 'Quy', 'Roy', 'Sue'], async (Q) => { for (const p of Q) p.send({ t: 'queue', size: 1 }); }); assert.deepStrictEqual(r.got, r.dist.map((x) => (x < 38 ? 'near' : ''))); assert.strictEqual(r.v.f.length, 0); console.log(`✓ six strangers: only close by (${r.dist.join(', ')} m)`); for (const p of r.Q) p.ws.close();
+    r = await far(['Tia', 'Uwe'], room('trust')); assert(r.got.every((x) => x !== 'far')); console.log('✓ Trust Nobody: only close by, also with friends'); for (const p of r.Q) p.ws.close(); console.log('ALL VOICE TESTS PASSED');
   } catch (e) { console.error('FAILED', e); process.exitCode = 1; } finally { srv.kill(); setTimeout(() => process.exit(), 100); }
 })();

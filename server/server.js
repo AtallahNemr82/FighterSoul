@@ -3,7 +3,7 @@
 // and validates every shot so players can't simply send "I killed everyone".
 'use strict';
 
-const VERSION = '3.87'; // shown on /health, so you can see which version is really running
+const VERSION = '3.88'; // shown on /health, so you can see which version is really running
 
 //#core-begin  (everything up to #core-end also runs INSIDE the game, for playing without internet: tools/make-core.mjs copies it)
 function createGame(WEAPONS, CHARS, cfg) {
@@ -590,29 +590,35 @@ const VOICE_R = 38, REPORTS = 3, BAN = 24 * 3600e3;
 const bans = new Map(), reports = new Map(); // by the anonymous number of an installation
 const pidOf = (s) => { if (typeof s !== 'string' || !/^[a-z0-9]{16,40}$/.test(s)) return null; let a = 0x811c9dc5, b = 0x1b873593; for (let i = 0; i < s.length; i++) { a = Math.imul(a ^ s.charCodeAt(i), 16777619) >>> 0; b = Math.imul(b ^ s.charCodeAt(i), 2246822519) >>> 0; b = (b ^ (b >>> 13)) >>> 0; } return a.toString(36) + b.toString(36); };
 const banned = (c) => { const u = bans.get(c.pid); if (!u) return 0; if (u < now()) { bans.delete(c.pid); return 0; } return u; };
-/** Who has voice on in this match (only people who have it on themselves are told). */
+/** Friends: the same own room, or a team made with a code. */
+const pals = (m, a, b) => !!m.room || (!!a.party && a.party === b.party);
+/** Do these two hear each other however far apart they are? Friends and teammates do, and so does everybody while only a few real
+ *  people are in the match. Not in Trust Nobody: whispering in a corner is what that game is about. */
+const farVoice = (m, me, p, a, b) => m.over || (m.size > 1 && me.team === p.team && !m.trust) || (!m.trust && (pals(m, a, b) || humans(m).length <= 4));
+/** Who has voice on in this match, who of them you hear from anywhere, and who has it off (only people who have it on themselves are told). */
 function tellVoices(m) {
-  const l = humans(m).filter((p) => { const c = clients.get(p.id); return c.vOn && !banned(c); }).map((p) => p.id);
-  for (const p of humans(m)) { const c = clients.get(p.id); if (c.vOn) send(c, { t: 'vwho', l }); }
+  const all = humans(m), on = all.filter((p) => { const c = clients.get(p.id); return c.vOn && !banned(c); }), l = on.map((p) => p.id);
+  for (const p of all) { const c = clients.get(p.id); if (c.vOn) send(c, { t: 'vwho', l, f: on.filter((q) => q !== p && farVoice(m, p, q, c, clients.get(q.id))).map((q) => q.id), o: all.filter((q) => !on.includes(q)).map((q) => q.id) }); }
 }
 function onVoice(c, msg, t) {
   const m = matches.get(c.matchId), me = m && m.players.get(c.id);
   if (!me || me.gone || !c.vOn || !c.pid || banned(c)) return;
   if (typeof msg.d !== 'string' || msg.d.length < 8 || msg.d.length > 1100 || !/^[A-Za-z0-9+/]+={0,2}$/.test(msg.d) || !Number.isInteger(msg.n)) return;
   if (t - (c.vT || 0) > 1000) { c.vT = t; c.vN = 0; } if (++c.vN > 26) return;
-  const out = { t: 'vc', id: c.id, n: msg.n, d: msg.d, r: c.vRec ? 1 : undefined };
+  const out = { t: 'vc', id: c.id, n: msg.n, d: msg.d, r: c.vRec ? 1 : undefined }, wide = { ...out, f: 1 }; // (f: at full loudness, wherever they are)
   for (const p of humans(m)) {
     if (p === me) continue;
     const q = clients.get(p.id);
     if (!q.vOn || (q.vBlock && q.vBlock.has(c.pid)) || (c.vBlock && c.vBlock.has(q.pid))) continue;
-    // once the match is decided everybody hears everybody; before that the eliminated only talk among themselves
+    const far = farVoice(m, me, p, c, q);
+    // once the match is decided everybody hears everybody; before that the eliminated only talk among themselves (and with their friends)
     if (!m.over) {
       const mate = m.size > 1 && me.team === p.team;
-      if (!mate && (m.trust || m.mode === 'br') && me.alive !== p.alive) continue;
+      if (!mate && (m.trust || (m.mode === 'br' && !pals(m, c, q))) && me.alive !== p.alive) continue;
       const near = Math.hypot(p.p[0] - me.p[0], p.p[2] - me.p[2]) < VOICE_R || (cabOf(me) >= 0 && cabOf(me) === cabOf(p));
-      if (me.alive && !near && !mate) continue;
+      if (me.alive && !near && !mate && !far) continue;
     }
-    send(q, out);
+    send(q, far ? wide : out);
   }
 }
 function onReport(c, msg, t) {
@@ -1170,7 +1176,7 @@ function leaveMatch(c) {
   if (!m) return;
   const p = m.players.get(c.id);
   if (!p || p.gone) return;
-  p.gone = true; if (p.soul) { p.soul = null; bcast(m, { t: 'soul', id: p.id, off: 1 }); }
+  p.gone = true; if (!m.over) tellVoices(m); if (p.soul) { p.soul = null; bcast(m, { t: 'soul', id: p.id, off: 1 }); }
   if (m.trust && p.alive) { p.alive = false; if (letCrateGo(m, p)) tellCrates(m); trustEnd(m); }
   if (m.heist && dropGold(m, p)) tellGold(m);
   if (m.hide && p.alive && !m.over) { p.alive = false; hideEnd(m); }
