@@ -3,7 +3,7 @@
 // and validates every shot so players can't simply send "I killed everyone".
 'use strict';
 
-const VERSION = '3.89'; // shown on /health, so you can see which version is really running
+const VERSION = '3.90'; // shown on /health, so you can see which version is really running
 
 //#core-begin  (everything up to #core-end also runs INSIDE the game, for playing without internet: tools/make-core.mjs copies it)
 function createGame(WEAPONS, CHARS, cfg) {
@@ -183,9 +183,10 @@ const EVERY = { has: (w) => w !== 'minigun', add() {} }; // (a bot's game knows 
 const humans = (m) => [...m.players.values()].filter((p) => !p.bot && !p.gone && clients.has(p.id));
 /** The connected player closest to a spot; `cur` keeps it unless somebody is clearly closer (so it doesn't flip to and fro). */
 function hostFor(m, at, cur) {
-  let best = null, bd = Infinity;
+  let best = null, bd = Infinity; const t = now();
   for (const p of humans(m)) {
-    const d = Math.hypot(p.p[0] - at[0], p.p[2] - at[2]) * (p.id === cur ? 0.65 : 1) + (p.alive ? 0 : 40);
+    // (whoever is still loading, or has put the game away for a moment, can't run a bot: it would stand still for everybody)
+    const d = Math.hypot(p.p[0] - at[0], p.p[2] - at[2]) * (p.id === cur ? 0.65 : 1) + (p.alive ? 0 : 40) + (t - (p.seen || 0) > 3000 ? 1e4 : 0);
     if (d < bd) { bd = d; best = p.id; }
   }
   return best;
@@ -394,9 +395,9 @@ function finish(m, team) {
   if (m.over) return;
   m.over = true;
   const l = [...m.players.values()].filter((p) => !p.gone);
-  const won = (p) => (m.hide ? p.team === team && !p.found : m.trust ? m.trust.roles.get(p.id) === team : p.team === team);
+  const won = (p) => (m.pg && m.pg.share ? p.alive : m.hide ? p.team === team && !p.found : m.trust ? m.trust.roles.get(p.id) === team : p.team === team);
   const worth = (p) => (won(p) ? 1e6 : 0) + (m.pg ? partyWorth(p) : 0) + (m.mode === 'gun' ? p.lv * 1e3 : m.mode === 'oitc' ? Math.max(0, p.lives) * 1e3 : 0) + (m.pg && m.pg.game !== 'soccer' ? 0 : p.kills * 10) - p.deaths * 0.01;
-  l.sort((a, b) => worth(b) - worth(a)).forEach((p, i) => { p.place = m.M.teams || m.trust || m.hide ? (won(p) ? 1 : 2) : m.mode === 'surv' ? 1 : i + 1; });
+  l.sort((a, b) => worth(b) - worth(a)).forEach((p, i) => { p.place = m.M.teams || m.trust || m.hide ? (won(p) ? 1 : 2) : m.mode === 'surv' || (m.pg && m.pg.share && won(p)) ? 1 : i + 1; });
   const top = l[0] || null;
   bcast(m, { t: 'end', mode: m.mode, game: m.pg ? m.pg.game : undefined, wave: m.mode === 'surv' ? m.wave : undefined, winner: team !== null && top ? top.id : null, team, score: m.M.teams ? m.score : undefined, rule: m.rule, done: m.trust ? m.trust.done : undefined, standings: l.map((p) => ({ id: p.id, role: m.trust ? m.trust.roles.get(p.id) : undefined, team: p.team, name: p.name, kills: p.kills, deaths: p.deaths, lv: p.lv, place: p.place, bot: p.bot || undefined })) });
   for (const p of m.players.values()) if (!p.gone) rank(m, p);
@@ -1119,7 +1120,7 @@ function tickMatch(m, dt) {
       if (m.heist && m.heist.round === 1) return swapSides(m);
       if (m.M.teams) return finish(m, m.score[0] === m.score[1] ? null : m.score[0] > m.score[1] ? 0 : 1);
       if (m.hide) return finish(m, 0); // not everybody was found
-      if (m.pg) { const l = [...m.players.values()].filter((p) => !p.gone); if (m.pg.game === 'race') return partyRace(m, l); const w = pickOf(l.filter((p) => p.alive)); return finish(m, w ? w.team : null); }
+      if (m.pg) { const l = [...m.players.values()].filter((p) => !p.gone); if (m.pg.game === 'race') return partyRace(m, l); const up = l.filter((p) => p.alive); for (const p of up) p.kills = Math.round(m.pg.t); m.pg.share = true; return finish(m, up[0] ? up[0].team : null); } // (everybody who is still standing has won)
       if (m.trust) return finish(m, 'traitor'); // out of time
       const l = [...m.players.values()].filter((p) => !p.gone).sort((a, b) => (m.mode === 'gun' ? b.lv - a.lv : b.lives - a.lives) || b.kills - a.kills);
       return finish(m, l[0] ? l[0].team : null);
@@ -1173,6 +1174,11 @@ function tickMatch(m, dt) {
   });
 }
 
+/** Everybody you played against has left (a room without bots): you have won, nobody has to wait for the clock. */
+function nobodyLeft(m) {
+  if (m.over || m.mode === 'surv' || m.trust || m.hide || (m.pg && m.pg.game !== 'soccer')) return; // (those say themselves when it is over)
+  const l = [...m.players.values()].filter((p) => !p.gone), left = new Set(l.map((p) => p.team)); if (l.some((p) => !p.bot) && left.size === 1) finish(m, l[0].team);
+}
 function leaveMatch(c) {
   const m = matches.get(c.matchId);
   if (!m) return;
@@ -1183,7 +1189,7 @@ function leaveMatch(c) {
   if (m.heist && dropGold(m, p)) tellGold(m);
   if (m.hide && p.alive && !m.over) { p.alive = false; hideEnd(m); }
   if (m.pg && p.alive && !m.over) { p.alive = false; partyLeft(m); }
-  if (m.M) { p.alive = false; p.back = 0; bcast(m, { t: 'leave', id: c.id }, c.id); if (humans(m).length && m.mode === 'surv' && !humans(m).some((q) => q.alive)) finish(m, null); if (m.mode === 'oitc') { const l = [...m.players.values()].filter((q) => !q.out && !q.gone); if (l.length <= 1) finish(m, l[0] ? l[0].team : null); } shareBots(m); return; }
+  if (m.M) { p.alive = false; p.back = 0; bcast(m, { t: 'leave', id: c.id }, c.id); if (humans(m).length && m.mode === 'surv' && !humans(m).some((q) => q.alive)) finish(m, null); if (m.mode === 'oitc') { const l = [...m.players.values()].filter((q) => !q.out && !q.gone); if (l.length <= 1) finish(m, l[0] ? l[0].team : null); } nobodyLeft(m); shareBots(m); return; }
   if (p.alive) {
     bcast(m, { t: 'leave', id: c.id }, c.id);
     killPlayer(m, p, null, 'left');
@@ -1283,7 +1289,7 @@ function onMessage(c, raw) {
     case 'state': {
       const m = matches.get(c.matchId);
       const p = m && m.players.get(c.id);
-      if (!p || !p.alive || !isVec(msg.p)) return;
+      if (!p) return; p.seen = t; if (!p.alive || !isVec(msg.p)) return;
       // basic speed check: ignore teleports
       const last = p.hist[p.hist.length - 1];
       const dtS = Math.max(0.03, (t - last.t) / 1000);
@@ -1325,7 +1331,7 @@ function onMessage(c, raw) {
     case 'bots': {
       // where the bots you run are
       const m = matches.get(c.matchId);
-      if (!m || !Array.isArray(msg.l)) return;
+      if (!m || !Array.isArray(msg.l)) return; { const me = m.players.get(c.id); if (me) me.seen = t; }
       for (const q of msg.l.slice(0, 40)) {
         const p = Array.isArray(q) && m.players.get(q[0]);
         if (!p || !p.bot || p.host !== c.id || !p.alive || ![q[1], q[2], q[3], q[4], q[5]].every(isNum)) continue;
