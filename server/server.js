@@ -3,9 +3,81 @@
 // and validates every shot so players can't simply send "I killed everyone".
 'use strict';
 
-const VERSION = '3.92'; // shown on /health, so you can see which version is really running
+const VERSION = '3.93'; // shown on /health, so you can see which version is really running
 
 //#core-begin  (everything up to #core-end also runs INSIDE the game, for playing without internet: tools/make-core.mjs copies it)
+// ------------------------------------------------------------------ small updates
+// Where everybody is goes out 15 times a second. As text that was 95 % of all data and most of the work. A game that says `z: 1` gets
+// it packed into numbers instead, and only what changed since it last heard about somebody. The writer (in the match) and the reader
+// (in the game) stand next to each other here, so they always fit together. Older games still get text.
+//  one packet: parcels first (each: its length, then 2 a shot or 3 zombies), a 0, then where everybody is (nothing, if nobody moved).
+const PHASES = ['wait', 'hold', 'shrink', 'final', 'arena'], ZMODES = ['roam', 'chase', 'swipe', 'grab', 'stun', 'dead'], TAU = Math.PI * 2, QN = 24;
+const i16 = (v) => Math.max(-32768, Math.min(32767, Math.round(v))), turn16 = (a) => Math.round(((a % TAU) + TAU) % TAU / TAU * 65536) & 65535, unturn = (v) => { const a = v / 65536 * TAU; return a > Math.PI ? a - TAU : a; };
+class Writer {
+  constructor(n = 1 << 16) { this.b = new Uint8Array(n); this.n = 0; }
+  u8(v) { this.b[this.n++] = v; } u16(v) { this.b[this.n++] = v & 255; this.b[this.n++] = (v >> 8) & 255; }
+  /** any whole number from 0, small ones in one byte */
+  uv(v) { v = Math.max(0, Math.round(v)); while (v > 127) { this.b[this.n++] = (v & 127) | 128; v = Math.floor(v / 128); } this.b[this.n++] = v; }
+  sv(v) { v = Math.round(v); this.uv(v < 0 ? -v * 2 - 1 : v * 2); }
+  put(q) { this.b.set(q, this.n); this.n += q.length; }
+  cut() { const q = this.b.slice(0, this.n); this.n = 0; return q; }
+}
+class Reader {
+  constructor(d) { this.b = d instanceof ArrayBuffer ? new Uint8Array(d) : d; this.n = 0; }
+  get more() { return this.n < this.b.length; }
+  u8() { if (this.n >= this.b.length) throw new Error('message too short'); return this.b[this.n++]; } u16() { const a = this.u8(); return a | (this.u8() << 8); } i16() { const v = this.u16(); return v > 32767 ? v - 65536 : v; } i8() { const v = this.u8(); return v > 127 ? v - 256 : v; }
+  uv() { let v = 0, k = 1; for (let i = 0; i < 6; i++) { const q = this.u8(); v += (q & 127) * k; if (q < 128) break; k *= 128; } return v; }
+  sv() { const v = this.uv(); return v % 2 ? -(v + 1) / 2 : v / 2; }
+}
+// one player as whole numbers: 0-2 place, 3-4 where they look, 5-6 weapon and yes/no, 7-8 health and shield, 9-17 car, 18-23 passenger, glider, jet pack, gas mask
+const PARTS = [[0, 3], [3, 5], [5, 7], [7, 9], [9, 18], [18, 24]];
+function writePlayer(w, ix, q, em, mask, small) {
+  // mask: 1 place moved a little, 2 place, 4 look, 8 weapon, 16 health, 32 car, 64 the rest, 128 emote
+  w.u8(ix); w.u8(mask);
+  if (mask & 1) { w.u8(small[0] & 255); w.u8(small[1] & 255); w.u8(small[2] & 255); } if (mask & 2) { w.u16(q[0]); w.u16(q[1]); w.u16(q[2]); }
+  if (mask & 4) { w.u16(q[3]); w.u8(q[4] & 255); } if (mask & 8) { w.u8(q[5]); w.u8(q[6]); } if (mask & 16) { w.uv(q[7]); w.uv(q[8]); }
+  if (mask & 32) { w.uv(q[9]); if (q[9]) { w.u16(q[10]); w.u16(q[11]); w.u8(q[12]); w.u8(q[17] | (q[16] ? 4 : 0)); if (q[16]) { w.u16(q[13]); w.u16(q[14]); w.u16(q[15]); } } }
+  if (mask & 64) { w.uv(q[18]); w.u8(q[19] | (q[21] << 2) | (q[22] << 4)); w.u8(q[20]); if (q[22]) w.uv(q[23]); }
+  if (mask & 128) { w.u8(em.length); for (let i = 0; i < em.length; i++) w.u8(em.charCodeAt(i)); }
+}
+/** The game's side: turns the small messages back into the ones it knows. */
+class Decoder {
+  constructor() { this.guns = []; this.ids = []; this.me = null; this.reset(); }
+  reset() { this.t = new Map(); this.near = new Set(); this.storm = null; this.stormT = 0; this.stormAt = 0; }
+  /** every message in plain text comes by here first: who is who, and the list of weapons */
+  take(m) { if (m.t === 'welcome') { if (m.guns) this.guns = m.guns; if (m.id) this.me = m.id; } if (m.t === 'start') { this.ids = m.players.map((p) => p.id); this.reset(); } }
+  /** One packet: the messages in it, in order. */
+  read(data, at = Date.now()) {
+    const r = new Reader(data), l = []; for (let n = r.uv(); n > 0; n = r.uv()) { if (r.n + n > r.b.length) throw new Error('message too short'); l.push(this.parcel(new Reader(r.b.subarray(r.n, r.n + n)))); r.n += n; }
+    if (r.more) l.push(this.places(r, at)); return l;
+  }
+  parcel(r) {
+    const kind = r.u8();
+    if (kind === 2) { const id = this.id(r.u8()), w = this.gun(r.u8()); return { t: 'shot', id, w, o: [r.i16() / 32, r.i16() / 100, r.i16() / 32], d: [r.i16() / 32767, r.i16() / 32767, r.i16() / 32767] }; }
+    if (kind === 3) { const id = this.id(r.u8()), l = []; while (r.more) { const n = r.uv(); l.push([id + '~' + n, r.i16() / 32, r.i16() / 100, r.i16() / 32, unturn(r.u8() * 256), ZMODES[r.u8()], 0]); } return { t: 'zs', id, l }; }
+    throw new Error('unknown message ' + kind);
+  }
+  places(r, at) {
+    const f = r.u8(); if (f & 2) this.reset();
+    if (f & 1) { const c = r.u8(); this.storm = [r.sv() / 100, r.sv() / 100, r.uv() / 100, c >> 3, PHASES[c & 7]]; this.stormT = r.uv() / 10; this.stormAt = at; }
+    for (let k = r.u8(); k > 0; k--) { const ix = r.u8(); if (!this.near.delete(ix)) this.near.add(ix); }
+    const out = new Set();
+    for (let full = r.u8(); r.more; full--) this.player(r, full > 0, out);
+    const l = []; for (const ix of this.near) { const s = this.t.get(ix); if (s) l.push(s); } for (const ix of out) if (!this.near.has(ix)) l.push(this.t.get(ix));
+    return { t: 'snap', players: l, storm: this.storm || undefined, stormT: Math.max(0, +(this.stormT - (at - this.stormAt) / 1000).toFixed(1)) };
+  }
+  id(ix) { const q = this.ids[ix]; if (q === undefined) throw new Error('nobody has number ' + ix); return q; }
+  gun(k) { const q = this.guns[k]; if (q === undefined) throw new Error('no weapon ' + k); return q; }
+  player(r, full, out) {
+    const ix = r.u8(), mask = r.u8(); let s = this.t.get(ix); if (!s) { if (!full) throw new Error('a change for somebody unknown'); this.t.set(ix, (s = { id: this.id(ix), q: [0, 0, 0] })); } out.add(ix);
+    if (full) { s.v = -1; s.vy = s.vs = 0; s.vf = s.vq = s.vb = s.sv = s.ss = s.em = s.gl = s.jt = s.mk = undefined; }
+    if (mask & 1) { s.q[0] += r.i8(); s.q[1] += r.i8(); s.q[2] += r.i8(); } if (mask & 2) s.q = [r.i16(), r.i16(), r.i16()]; if (mask & 3) s.p = [s.q[0] / 32, s.q[1] / 100, s.q[2] / 32];
+    if (mask & 4) { s.yaw = unturn(r.u16()); s.pitch = r.i8() / 100; } if (mask & 8) { s.w = this.gun(r.u8()); const b = r.u8(); s.c = b & 1; s.alive = !!(b & 2); s.r = b & 4 ? 1 : 0; } if (mask & 16) { s.hp = r.uv(); s.sh = r.uv(); }
+    if (mask & 32) { s.v = r.uv() - 1; s.vy = s.vs = 0; s.vf = s.vq = s.vb = undefined; if (s.v >= 0) { s.vy = unturn(r.u16()); s.vs = r.i16() / 10; const g = r.u8(), b = r.u8(); s.vf = g === 255 ? undefined : g / 250; s.vb = b & 3 || undefined; if (b & 4) s.vq = [r.i16() / 1000, r.i16() / 1000, r.i16() / 1000]; } }
+    if (mask & 64) { const v = r.uv(), b = r.u8(), g = r.u8(), k = b >> 4; s.sv = v ? v - 1 : undefined; s.ss = v ? b & 3 : undefined; s.jt = (b >> 2) & 3 || undefined; s.gl = g || undefined; s.mk = k ? [k, r.uv() / 10] : undefined; }
+    if (mask & 128) { let e = ''; for (let n = r.u8(); n > 0; n--) e += String.fromCharCode(r.u8()); s.em = e || undefined; }
+  }
+}
 function createGame(WEAPONS, CHARS, cfg) {
 WEAPONS = Object.assign(Object.create(null), WEAPONS); CHARS = Object.assign(Object.create(null), CHARS); // (so that '__proto__' and the like are nobody's name)
 const FILL = cfg.FILL ?? 20; // battle royale: empty places are filled with bots up to this many fighters (0 = no bots)
@@ -27,10 +99,10 @@ const matches = new Map();
 const now = () => Date.now();
 // what somebody has to hear even if their line was gone for a moment is numbered and kept for a while; the rest is forgotten
 const FLEETING = new Set(['shot', 'proj', 'horn', 'vc', 'bs', 'queue', 'zgrab', 'welcome']), HOLD = (cfg.hold || 0) * 1000;
-const send = (c, msg) => {
-  if (!c || !c.ws) return; let j = JSON.stringify(msg);
-  if (c.log && c.state === 'match' && !FLEETING.has(msg.t)) {
-    const t = now(); j = j.slice(0, -1) + ',"q":' + ++c.said + '}'; c.log.push({ n: c.said, t, j });
+const send = (c, msg) => { if (c && c.ws) put(c, JSON.stringify(msg), !FLEETING.has(msg.t)); };
+const put = (c, j, keep) => {
+  if (keep && c.log && c.state === 'match') {
+    const t = now(); c.log.push({ n: ++c.said, t, j }); j = j.slice(0, -1) + ',"q":' + c.said + '}'; // (the text itself is kept once for the whole match)
     if (c.log.length > 6000 || t - c.log[0].t > HOLD + 45000) c.log.splice(0, Math.max(1, c.log.findIndex((l) => t - l.t < HOLD + 40000)));
   }
   if (c.ws.readyState === 1) c.ws.send(j);
@@ -96,6 +168,7 @@ function lineReady(L) {
   return false;
 }
 function broadcastQueue() {
+  told = now();
   for (const L of Object.values(lines)) {
     if (!L.groups.length) continue;
     const n = heads(L), countdown = L.at ? Math.max(0, Math.ceil((L.at - now()) / 1000)) : undefined;
@@ -104,14 +177,16 @@ function broadcastQueue() {
   }
 }
 
+/** Somebody came or went: looked at once per tick, however many they are. */
+let stir = false, told = 0; const queueNews = () => { stir = true; };
 function updateQueue() {
-  for (const L of Object.values(lines)) {
+  for (const L of Object.values(lines)) for (let more = 12; more > 0; more--) { // (a great crowd: several matches at once)
     for (const g of L.groups) g.ids = g.ids.filter((id) => clients.has(id) && clients.get(id).state === 'queue');
     L.groups = L.groups.filter((g) => g.ids.length);
-    if (L.mode === 'surv') for (const g of [...L.groups]) if (g.party) { L.groups.splice(L.groups.indexOf(g), 1); startMatch([g.ids], 4, 'surv'); } // friends who made a team play together, nobody else joins
-    if (!lineReady(L)) { L.at = null; continue; }
+    if (more === 12 && L.mode === 'surv') for (const g of [...L.groups]) if (g.party) { L.groups.splice(L.groups.indexOf(g), 1); startMatch([g.ids], 4, 'surv'); } // friends who made a team play together, nobody else joins
+    if (!lineReady(L)) { L.at = null; break; }
     if (!L.at) L.at = now() + COUNTDOWN * 1000;
-    if (heads(L) < maxFor(L) && now() < L.at) continue;
+    if (heads(L) < maxFor(L) && now() < L.at) break;
     L.at = null;
     const go = [], stay = [];
     let n = 0;
@@ -155,12 +230,12 @@ function onParty(c, msg) {
   if (msg.a === 'create' || msg.a === 'join') {
     let code = String(msg.code || '').toUpperCase().replace(/[^A-Z]/g, '').slice(0, 4);
     let P = msg.a === 'join' ? parties.get(code) : null;
-    if (msg.a === 'join' && !P && !(msg.again && code.length === 4)) return send(c, { t: 'partyerr', why: 'none' });
+    if (msg.a === 'join' && !P && !(msg.again && code.length === 4 && here(code))) return elsewhere(c, code, { t: 'partyerr', why: 'none' });
     if (P && !P.ids.includes(c.id) && P.ids.length >= P.size) return send(c, { t: 'partyerr', why: 'full' });
     if (P && P.ids.includes(c.id)) return tellParty(P);
     leaveLines(c.id); c.state = 'lobby'; leaveParty(c);
     if (!P) {
-      if (msg.a === 'create') do code = Array.from({ length: 4 }, () => LETTERS[Math.floor(Math.random() * LETTERS.length)]).join(''); while (parties.has(code));
+      if (msg.a === 'create') code = newCode(4, (q) => parties.has(q));
       parties.set(code, (P = { code, size, mode, ids: [] })); // ("again": the first one back from a match opens the same team again)
     }
     P.ids.push(c.id); c.party = P.code;
@@ -168,7 +243,7 @@ function onParty(c, msg) {
     const g = lines[P.mode === 'br' ? P.size : P.mode].groups.find((q) => q.party === P.code);
     if (g && g.ids.length) { g.ids.push(c.id); c.state = 'queue'; }
     tellParty(P);
-    broadcastQueue();
+    queueNews();
     return;
   }
   if (msg.a === 'start') {
@@ -178,8 +253,7 @@ function onParty(c, msg) {
     if (!ids.length) return;
     for (const id of ids) clients.get(id).state = 'queue';
     lines[P.mode === 'br' ? P.size : P.mode].groups.push({ ids, since: now(), party: P.code });
-    updateQueue();
-    broadcastQueue();
+    queueNews();
   }
 }
 
@@ -262,7 +336,7 @@ function startMatch(teams, size = 1, mode = 'br', room = null) {
     const r = mode === 'heist' ? (T.k === crew ? 9 : 62) : mode === 'hide' ? (T.k ? 4 : 16) : n > 12 && !M ? ring * Math.sqrt(0.08 + 0.92 * ((T.k * 0.618034) % 1)) : ring; // big lobbies fill the circle, small ones stand round it
     const off = (T.i - (T.n - 1) / 2) * 3;
     const p = [mid[0] + Math.sin(a) * r + Math.cos(a) * off, 0, mid[1] + Math.cos(a) * r - Math.sin(a) * off];
-    if (!c.bot) { c.state = 'match'; c.matchId = id; }
+    if (!c.bot) { c.state = 'match'; c.matchId = id; c.box = c.zs = null; }
     const C = CHARS[c.skin] || CHARS.kade;
     players.set(cid, {
       id: cid, bot: !!c.bot, skill: c.skill, host: null, mul: c.bot ? 0.36 + c.skill * 0.36 : 1, team: T.k, name: c.name, skin: c.skin, look: c.look, nameFx: c.nameFx, banner: c.banner, crown: c.crown, pet: c.pet, petLv: c.petLv, pick: c.pick, p, yaw: a + Math.PI, pitch: 0, w: c.weapon,
@@ -285,7 +359,7 @@ function startMatch(teams, size = 1, mode = 'br', room = null) {
       ? { cx: mid[0], cz: mid[1], r: mode === 'heist' ? 700 : M.r || ARENA_R, fromR: M.r || ARENA_R, toR: mode === 'heist' ? 700 : M.r || ARENA_R, state: 'arena', t: 9999, dur: 20, phase: 4, tick: 1 }
       : { cx: mid[0] + (Math.random() - 0.5) * ring * 0.8, cz: mid[1] + (Math.random() - 0.5) * ring * 0.8, r: mapSize * 1.5, fromR: 0, toR: 0, state: 'wait', t: 45 + Math.round(mapSize * 0.05), dur: 20, phase: 0, tick: 1 },
   };
-  matches.set(id, m);
+  matches.set(id, m); m.no = nextId; m.at = now(); { let k = 0; for (const p of players.values()) p.ix = k++; }
   for (const p of players.values()) if (p.bot) p.host = hostFor(m, p.p, null);
   if (mode === 'gun' || mode === 'oitc') for (const p of players.values()) if (!p.bot) p.allowed = new Set([mode === 'gun' ? LADDER[0] : 'pistol', 'pickaxe']);
   if (m.only) for (const p of players.values()) { p.w = m.only; if (!p.bot) p.allowed = new Set([m.only, 'pickaxe']); }
@@ -308,7 +382,64 @@ function startMatch(teams, size = 1, mode = 'br', room = null) {
 // ------------------------------------------------------------------ match logic
 function bcast(m, msg, exceptId) {
   const not = exceptId ? (m.players.get(exceptId) || {}).host || exceptId : null; // (what a bot does comes from its host's game, which has already shown it)
-  for (const p of m.players.values()) if (!p.bot && p.id !== not) send(clients.get(p.id), msg);
+  let j = null; const keep = !FLEETING.has(msg.t);
+  for (const p of m.players.values()) if (!p.bot && p.id !== not) { const c = clients.get(p.id); if (c && c.ws) put(c, j || (j = JSON.stringify(msg)), keep); }
+}
+
+// ---- small updates: the match's side (see Writer)
+const GUNS = Object.keys(WEAPONS), GUN_NO = new Map(GUNS.map((w, i) => [w, i])), W = new Writer(), tmp = new Int32Array(QN); let few = [0, 0, 0];
+const wide = (m) => m.players.size <= 250;
+/** What this player looks like in numbers, and what of it is new since the last time. Once per tick, for everybody together. */
+function look(m, p) {
+  const q = tmp; q[0] = i16(p.p[0] * 32); q[1] = i16(p.p[1] * 100); q[2] = i16(p.p[2] * 32); q[3] = turn16(p.yaw); q[4] = Math.max(-127, Math.min(127, Math.round(p.pitch * 100)));
+  q[5] = GUN_NO.get(p.w) ?? 0; q[6] = (p.c ? 1 : 0) | (p.alive ? 2 : 0) | (p.r ? 4 : 0); q[7] = Math.max(0, Math.round(p.hp)); q[8] = Math.max(0, Math.round(p.sh)); for (let i = 9; i < QN; i++) q[i] = 0;
+  if (p.v >= 0) { q[9] = p.v + 1; q[10] = turn16(p.vy || 0); q[11] = i16((p.vs || 0) * 10); q[12] = p.vf === undefined ? 255 : Math.round(p.vf * 250); if (p.vq) { q[13] = i16(p.vq[0] * 1000); q[14] = i16(p.vq[1] * 1000); q[15] = i16(p.vq[2] * 1000); q[16] = 1; } q[17] = p.vb & 3; }
+  if (p.sv >= 0) { q[18] = p.sv + 1; q[19] = p.ss; } q[20] = p.gl || 0; q[21] = p.jt || 0; const k = maskOf(p); if (k) { q[22] = k[0]; q[23] = Math.max(0, Math.round(k[1] * 10)); }
+  const em = p.em || '', o = p.q; if (!o) { p.q = Int32Array.from(q); p.qem = em; p.chg = m.tick; p.was = -1; p.hot = m.tick; p.full = p.bit = null; return; }
+  let mask = 0; for (let g = 0; g < 6; g++) { const [a, b] = PARTS[g]; for (let i = a; i < b; i++) if (q[i] !== o[i]) { mask |= g ? 2 << g : 2; break; } } if (em !== p.qem) mask |= 128;
+  if (!mask) return;
+  if (mask & 2) { few = [q[0] - o[0], q[1] - o[1], q[2] - o[2]]; if (few.every((v) => v >= -127 && v <= 127)) mask = (mask & ~2) | 1; }
+  p.was = p.chg; p.chg = m.tick; if (mask & 88) p.hot = m.tick; o.set(q); p.qem = em; p.full = null; const n = W.n; writePlayer(W, p.ix, o, em, mask, few); p.bit = W.b.slice(n, W.n); W.n = n;
+}
+const whole = (p) => { if (!p.full) { const q = p.q, n = W.n; writePlayer(W, p.ix, q, p.qem, 2 | 4 | 8 | 16 | (q[9] ? 32 : 0) | (q[18] || q[20] || q[21] || q[22] ? 64 : 0) | (p.qem ? 128 : 0), few); p.full = W.b.slice(n, W.n); W.n = n; } return p.full; };
+/** Everything `me` should hear this tick, as small as it gets. all: everybody, wherever they are. */
+function update(m, me, c, l, all, ghost) {
+  if (cfg.stuck && cfg.stuck(c.ws)) { c.zs = c.box = null; return; } // (a line that can't keep up: nothing piles up, and once it moves again they hear everything afresh)
+  let S = c.zs, fresh = false; if (!S || S.m !== m.id) { S = c.zs = { m: m.id, at: new Int32Array(l.length).fill(-1), near: new Uint8Array(l.length), idle: 99, storm: '' }; fresh = true; }
+  const s = m.storm, code = `${s.cx.toFixed(2)},${s.cz.toFixed(2)},${s.r.toFixed(2)},${s.phase},${s.state}`, tell = code !== S.storm || m.tick % 15 === 0, x = me.p[0], z = me.p[2]; let swaps = 0; const F = [], B = [], T = [];
+  for (let i = 0; i < l.length; i++) {
+    const o = l[i], dx = o.p[0] - x, dz = o.p[2] - z, near = ghost || o === me || dx * dx + dz * dz < 115600 ? 1 : 0;
+    if (near !== S.near[i]) { S.near[i] = near; T.push(i); swaps++; }
+    if (o === me) { if (S.at[i] < o.hot) { F.push(whole(o)); S.at[i] = m.tick; } continue; } // (where you are yourself, your own game knows best: only your health and the like)
+    if ((near || all) && S.at[i] < o.chg) { if (o.chg === m.tick && S.at[i] >= o.was && S.at[i] >= 0) B.push(o.bit); else F.push(whole(o)); }
+    if (near || all) S.at[i] = m.tick;
+  }
+  const box = c.box, news = tell || swaps || F.length || B.length || S.idle > 2; if (!news && !box) { S.idle++; return; }
+  W.n = 0; if (box) { c.box = null; for (const q of box) { W.uv(q.length); W.put(q); } } W.u8(0); if (!news) { S.idle++; wire(c.ws, W); return; } S.idle = 0;
+  W.u8((tell ? 1 : 0) | (fresh ? 2 : 0)); if (tell) { S.storm = code; W.u8((Math.min(31, s.phase) << 3) | Math.max(0, PHASES.indexOf(s.state))); W.sv(s.cx * 100); W.sv(s.cz * 100); W.uv(s.r * 100); W.uv(s.t * 10); }
+  W.u8(swaps); for (const i of T) W.u8(i); W.u8(F.length); for (const q of F) W.put(q); for (const q of B) W.put(q);
+  wire(c.ws, W);
+}
+const wire = cfg.wire || ((ws, w) => ws.send(w.cut()));
+/** Somebody shot: for whoever is near enough to see or hear it, and whoever is only watching. */
+function tellShot(m, me, w, o, d) {
+  let text = null, small = null; const not = (m.players.get(me.id) || {}).host || me.id;
+  for (const p of m.players.values()) {
+    if (p.bot || p.gone || p.id === not || (p.alive && Math.hypot(p.p[0] - me.p[0], p.p[2] - me.p[2]) > 340)) continue; const c = clients.get(p.id); if (!c || !c.ws || c.ws.readyState !== 1) continue;
+    if (!c.z || !wide(m)) { c.ws.send(text || (text = JSON.stringify({ t: 'shot', id: me.id, w, o, d }))); continue; }
+    if (!small) { W.n = 0; W.u8(2); W.u8(me.ix); W.u8(GUN_NO.get(w) ?? 0); W.u16(i16(o[0] * 32)); W.u16(i16(o[1] * 100)); W.u16(i16(o[2] * 32)); for (const v of d) W.u16(i16(v * 32767)); small = W.cut(); } pop(c, small);
+  }
+}
+/** Into the next packet: a few hundredths of a second later, but one packet instead of two. */
+const pop = (c, q) => { const l = c.box || (c.box = []); if (l.length < 200) l.push(q); };
+/** The zombies one player's game runs, for everybody near them. */
+function tellZombies(m, me, l) {
+  let text = null, small = null;
+  for (const p of m.players.values()) {
+    if (p === me || p.bot || Math.hypot(p.p[0] - me.p[0], p.p[2] - me.p[2]) > 260) continue; const c = clients.get(p.id); if (!c || !c.ws || c.ws.readyState !== 1) continue;
+    if (!c.z || !wide(m)) { c.ws.send(text || (text = JSON.stringify({ t: 'zs', id: me.id, l }))); continue; }
+    if (!small) { W.n = 0; W.u8(3); W.u8(me.ix); for (const q of l) { W.uv(parseInt(q[0].slice(me.id.length + 1), 10) || 0); W.u16(i16(q[1] * 32)); W.u16(i16(q[2] * 100)); W.u16(i16(q[3] * 32)); W.u8(turn16(q[4]) >> 8); W.u8(ZMODES.indexOf(q[5])); } small = W.cut(); } pop(c, small);
+  }
 }
 
 function aliveCount(m) {
@@ -597,7 +728,7 @@ function tickKicks(m) {
 
 // ---- voice: small pieces of sound go through the server (nobody sees anybody's address) to the people close enough to hear them
 const VOICE_R = 38, REPORTS = 3, BAN = 24 * 3600e3;
-const bans = new Map(), reports = new Map(); // by the anonymous number of an installation
+const bans = cfg.bans || new Map(), reports = new Map(); // by the anonymous number of an installation
 const pidOf = (s) => { if (typeof s !== 'string' || !/^[a-z0-9]{16,40}$/.test(s)) return null; let a = 0x811c9dc5, b = 0x1b873593; for (let i = 0; i < s.length; i++) { a = Math.imul(a ^ s.charCodeAt(i), 16777619) >>> 0; b = Math.imul(b ^ s.charCodeAt(i), 2246822519) >>> 0; b = (b ^ (b >>> 13)) >>> 0; } return a.toString(36) + b.toString(36); };
 const banned = (c) => { const u = bans.get(c.pid); if (!u) return 0; if (u < now()) { bans.delete(c.pid); return 0; } return u; };
 /** Friends: the same own room, or a team made with a code. */
@@ -640,7 +771,7 @@ function onReport(c, msg, t) {
   l.set(c.pid, t); reports.set(q.pid, l);
   log(`[report] ${c.name} (${c.pid}) reported ${q.name} (${q.pid}): ${why || 'voice'}, ${l.size} different players in 24 h`);
   send(c, { t: 'vreported', id: msg.id });
-  if (l.size >= REPORTS) { bans.set(q.pid, t + BAN); reports.delete(q.pid); log(`[report] ${q.name} (${q.pid}): voice off for 24 hours`); send(q, { t: 'vban', h: 24 }); tellVoices(m); }
+  if (l.size >= REPORTS) { bans.set(q.pid, t + BAN); if (cfg.saveBan) cfg.saveBan(q.pid, t + BAN); reports.delete(q.pid); log(`[report] ${q.name} (${q.pid}): voice off for 24 hours`); send(q, { t: 'vban', h: 24 }); tellVoices(m); }
 }
 
 // ---- the giant bosses: the server keeps the health; the nearest player's game moves it, everybody's game works out what hits THEM
@@ -729,17 +860,19 @@ const maskOf = (p) => (p.jugg ? (p.jugg.air > 0 ? [3, p.jugg.air] : undefined) :
 // ---- ranks: points for how you do against other people. The server works them out and signs them, so nobody can make up their own
 const RANKS = [0, 200, 500, 900, 1400, 2000], monthNo = (at = Date.now()) => { const d = new Date(at); return d.getUTCFullYear() * 12 + d.getUTCMonth(); };
 const board = cfg.ranks || new Map(); // pid -> { n: name, p: points, m: month, s: skin }
-const signRank = (pid, p, m) => (cfg.sign ? cfg.sign(pid + '|' + p + '|' + m) : '');
+// c: how many matches have counted. With several servers the newest one is right, whichever server it comes from
+const signRank = (pid, p, m, c) => (cfg.sign ? cfg.sign(pid + '|' + p + '|' + m + (c === undefined ? '' : '|' + c)) : '');
 /** A new month: everybody starts again with half of their points. */
 const carry = (r) => { const now_ = monthNo(); if (r.m < now_) { r.p = Math.floor(r.p * Math.pow(0.5, Math.min(12, now_ - r.m))); r.m = now_; } return r; };
 function loadRank(c, k) {
   if (!cfg.sign || !c.pid) return;
   let r = board.get(c.pid);
-  if (!r && k && Number.isInteger(k.p) && k.p >= 0 && k.p < 1e6 && Number.isInteger(k.m) && k.m <= monthNo() && typeof k.s === 'string' && k.s === signRank(c.pid, k.p, k.m)) r = { p: k.p, m: k.m };
-  if (r) { r.n = c.name; r.s = c.skin; board.set(c.pid, carry(r)); if (board.size > 5000) { const low = [...board].sort((a, b) => a[1].p - b[1].p)[0]; board.delete(low[0]); } }
+  const n = k && Number.isInteger(k.c) && k.c >= 0 && k.c < 1e7 ? k.c : undefined;
+  if (k && (!r || (n || 0) > (r.c || 0)) && Number.isInteger(k.p) && k.p >= 0 && k.p < 1e6 && Number.isInteger(k.m) && k.m <= monthNo() && typeof k.s === 'string' && k.s === signRank(c.pid, k.p, k.m, n)) r = { p: k.p, m: k.m, c: n || 0 };
+  if (r) { r.n = c.name; r.s = c.skin; board.set(c.pid, carry(r)); if (cfg.rankNews) cfg.rankNews(c.pid, r); if (board.size > 5000) { const low = [...board].sort((a, b) => a[1].p - b[1].p)[0]; board.delete(low[0]); } }
   c.rank = r || null; tellRank(c, 0);
 }
-function tellRank(c, d) { const r = c.rank || { p: 0, m: monthNo() }; send(c, { t: 'rank', p: r.p, m: r.m, d, s: signRank(c.pid, r.p, r.m) }); }
+function tellRank(c, d) { const r = c.rank || { p: 0, m: monthNo() }; const n = c.nx ? r.c || 0 : undefined; send(c, { t: 'rank', p: r.p, m: r.m, c: n, d, s: signRank(c.pid, r.p, r.m, n) }); }
 function rank(m, p) {
   if (p.bot || p.ranked || m.room || !cfg.sign || m.mode === 'surv' || m.pg) return; p.ranked = true;
   const c = clients.get(p.id); if (!c || !c.pid) return;
@@ -747,7 +880,7 @@ function rank(m, p) {
   if (!m.M) { const n = m.size > 1 ? new Set(all.map((q) => q.team)).size : all.length, k = n > 1 ? 1 - ((p.place || n) - 1) / (n - 1) : 0; d = Math.round(46 * (k - 0.42)) + kills + (p.place === 1 ? 14 : 0); }
   else d = (p.place === 1 ? 16 : -8) + Math.min(9, Math.floor(p.kills / 2));
   if (d > 0 && real < 2) d = Math.ceil(d * 0.35); // (nobody but bots: worth less)
-  const r = c.rank || { p: 0, m: monthNo() }, was = r.p; carry(r); r.p = Math.max(0, r.p + d); r.n = c.name; r.s = c.skin; c.rank = r; board.set(c.pid, r); tellRank(c, r.p - was); if (cfg.saveRanks) cfg.saveRanks();
+  const r = c.rank || { p: 0, m: monthNo() }, was = r.p; carry(r); r.c = (r.c || 0) + 1; r.p = Math.max(0, r.p + d); r.n = c.name; r.s = c.skin; c.rank = r; board.set(c.pid, r); tellRank(c, r.p - was); if (cfg.saveRanks) cfg.saveRanks(c.pid, r);
 }
 function topList(c) {
   const now_ = monthNo(), l = [...board].filter(([, r]) => r.m === now_ && r.p > 0).sort((a, b) => b[1].p - a[1].p), me = l.findIndex(([k]) => k === c.pid);
@@ -956,7 +1089,11 @@ function onPartyGame(m, p, msg, t) {
 const rooms = new Map(), MAP_HALF = 50, ROOM_MAX = 20, ONLY = ['pistol', 'revolver', 'shotgun', 'sniper', 'smg', 'pickaxe'];
 const hashOf = (s) => { let h = 2166136261; for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619) >>> 0; return h; };
 const isMap = (s) => typeof s === 'string' && /^FS1[a-l][0-9A-Za-z]{3,3000}$/.test(s);
-const newCode = (n, has) => { let c; do c = Array.from({ length: n }, () => LETTERS[Math.floor(Math.random() * LETTERS.length)]).join(''); while (has(c)); return c; };
+// With several processes or servers, a code itself says where its room or team lives (one of 64 places), so friends always end up together.
+const placeOf = (s) => { let h = 7; for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i) * 17) % 4093; return h % 64; }, here = (s) => cfg.place === undefined || placeOf(s) === cfg.place;
+const newCode = (n, has) => { let c; do c = Array.from({ length: n }, () => LETTERS[Math.floor(Math.random() * LETTERS.length)]).join(''); while (!here(c) || has(c)); return c; };
+/** Nobody here has this code: it lives somewhere else, or nowhere. */
+const elsewhere = (c, code, err) => { if (c.nx && !here(code)) send(c, { t: 'move', s: placeOf(code), err }); else send(c, err); };
 const roomSet = (s, old = {}) => {
   s = s && typeof s === 'object' ? s : {}; const R = { mode: 'tdm', size: 1, rule: null, only: null, bots: true, skill: 1, dis: false, map: null, mapName: '', ...old };
   if (s.mode === 'br' || (MODES[s.mode] && s.mode !== 'crazy')) R.mode = s.mode;
@@ -982,7 +1119,7 @@ function onRoom(c, msg) {
   if (msg.a === 'leave') return leaveRoom(c);
   if (msg.a === 'create' || msg.a === 'join') {
     const code = String(msg.code || '').toUpperCase().replace(/[^A-Z]/g, '').slice(0, 5); let R = msg.a === 'join' ? rooms.get(code) : null;
-    if (msg.a === 'join' && !R) return send(c, { t: 'roomerr', why: 'none' });
+    if (msg.a === 'join' && !R) return elsewhere(c, code, { t: 'roomerr', why: 'none' });
     if (R && !R.ids.includes(c.id) && R.ids.length >= ROOM_MAX) return send(c, { t: 'roomerr', why: 'full' });
     leaveLines(c.id); c.state = 'lobby'; leaveParty(c); if (c.room !== code) leaveRoom(c);
     if (!R) { const k = newCode(5, (q) => rooms.has(q)); rooms.set(k, (R = { code: k, ids: [], host: c.id, owner: c.pid || c.id, set: roomSet(msg.set), t: now() })); }
@@ -1074,7 +1211,7 @@ function onShot(c, m, msg) {
   if (Math.hypot(msg.o[0] - me.p[0], msg.o[2] - me.p[2]) > 7) return;
   const dl = Math.hypot(...msg.d) || 1;
   const d = msg.d.map((v) => v / dl);
-  bcast(m, { t: 'shot', id: me.id, w: msg.w, o: msg.o, d }, me.id);
+  tellShot(m, me, msg.w, msg.o, d);
 
   const hits = Array.isArray(msg.hits) ? msg.hits.slice(0, w.pellets) : [];
   const dmgBy = new Map();
@@ -1171,13 +1308,16 @@ function tickMatch(m, dt) {
   // players on a map almost 2 km wide, sending everyone everything would be 10,000 positions per tick)
   m.tick = (m.tick || 0) + 1;
   const pack = (p) => ({ id: p.id, p: p.p, yaw: p.yaw, pitch: p.pitch, w: p.w, c: p.c || 0, hp: Math.max(0, Math.round(p.hp)), sh: Math.round(p.sh), alive: p.alive, v: p.v ?? -1, vy: p.vy || 0, vf: p.vf, vq: p.vq, r: p.r || 0, vs: p.vs || 0, sv: p.sv >= 0 ? p.sv : undefined, ss: p.sv >= 0 ? p.ss : undefined, vb: p.vb || undefined, em: p.em || undefined, gl: p.gl || undefined, em: p.em || undefined, jt: p.jt || undefined, mk: maskOf(p) });
-  const all = [...m.players.values()].map((p) => ({ p, json: JSON.stringify(pack(p)) }));
-  const tail = JSON.stringify({ storm: [+s.cx.toFixed(2), +s.cz.toFixed(2), +s.r.toFixed(2), s.phase, s.state], stormT: Math.max(0, +s.t.toFixed(1)) }).slice(1);
+  const L = [...m.players.values()], small = wide(m); let any = false, texts = null; for (const p of L) if (!p.bot && !p.gone) { const c = clients.get(p.id); if (c) if (small && c.z) any = true; else texts = L; }
+  if (any) for (const p of L) look(m, p);
+  const all = L.map((p) => ({ p, json: texts ? JSON.stringify(pack(p)) : '' }));
+  const tail = !texts ? '' : JSON.stringify({ storm: [+s.cx.toFixed(2), +s.cz.toFixed(2), +s.r.toFixed(2), s.phase, s.state], stormT: Math.max(0, +s.t.toFixed(1)) }).slice(1);
   all.forEach((me, i) => {
     const c = clients.get(me.p.id);
-    if (!c || c.ws.readyState !== 1) return;
+    if (me.p.bot || !c || c.ws.readyState !== 1) return;
     const full = me.p.alive ? (m.tick + i) % 12 === 0 : (m.tick + i) % 3 === 0; // (someone watching after being eliminated sees everybody)
     if (!full && !me.p.alive && !me.p.soul) return;
+    if (small && c.z) return update(m, me.p, c, L, full, !me.p.alive && !me.p.soul);
     const list = full ? all : all.filter((o) => o === me || Math.hypot(o.p.p[0] - me.p.p[0], o.p.p[2] - me.p.p[2]) < 340);
     c.ws.send('{"t":"snap","players":[' + list.map((o) => o.json).join(',') + '],' + tail);
   });
@@ -1237,9 +1377,10 @@ function onMessage(c, raw) {
       c.pick = /^pick_[a-z0-9_]{2,24}$/.test(msg.pick) ? msg.pick : undefined;
       c.pid = pidOf(msg.vid);
       c.banner = /^banner_[a-z0-9_]{2,24}$/.test(msg.banner) ? msg.banner : undefined;
-      send(c, { t: 'welcome', id: c.id, online: clients.size, teams: true, modes: true, trust: true, voice: true, heist: true, rooms: true, party: true, blocks: true, shop: !!cfg.sign, key: c.key });
+      send(c, { t: 'welcome', id: c.id, online: cfg.online ? cfg.online() : clients.size, teams: true, modes: true, trust: true, voice: true, heist: true, rooms: true, party: true, blocks: true, shop: !!cfg.sign, key: c.key, place: cfg.place, guns: (c.nx = c.z = msg.z === 1 ? 1 : 0) ? GUNS : undefined });
       loadRank(c, msg.rank);
       break;
+    case 'plain': c.z = 0; break; // (this game can't read the small updates after all)
     case 'queue':
       // solo, or one player looking for teammates (`size` 2, 3 or 4)
       if (c.state === 'lobby' && c.name) {
@@ -1247,16 +1388,14 @@ function onMessage(c, raw) {
         leaveParty(c);
         c.state = 'queue';
         lines[key].groups.push({ ids: [c.id], since: now() });
-        updateQueue();
       }
-      broadcastQueue();
+      queueNews();
       break;
     case 'unqueue': // back to choosing a mode (a team that is waiting stops as a whole)
       if (c.state === 'queue') {
         const P = parties.get(c.party);
         for (const id of P ? P.ids : [c.id]) { const q = clients.get(id); if (q && q.state === 'queue') { q.state = 'lobby'; leaveLines(id); send(q, { t: 'queue', off: 1 }); } }
-        updateQueue();
-        broadcastQueue();
+        queueNews();
       }
       break;
     case 'party':
@@ -1266,10 +1405,10 @@ function onMessage(c, raw) {
       onRoom(c, msg);
       break;
     case 'map':
-      onMap(c, msg, t);
+      if (cfg.relay) cfg.relay(c, msg); else onMap(c, msg, t);
       break;
     case 'shop':
-      onShop(c, msg, t);
+      if (cfg.relay) cfg.relay(c, msg); else onShop(c, msg, t);
       break;
     case 'top':
       if (t - (c.topT || 0) > 700) { c.topT = t; send(c, topList(c)); }
@@ -1691,12 +1830,7 @@ function onMessage(c, raw) {
       const l = msg.l.slice(0, m.mode === 'surv' ? 26 : 8).filter((z) => Array.isArray(z) && typeof z[0] === 'string' && z[0].startsWith(c.id + '~') && z[0].length < 24 && [z[1], z[2], z[3], z[4]].every(isNum) && ['roam', 'chase', 'swipe', 'grab', 'stun', 'dead'].includes(z[5]) && Math.hypot(z[1] - me.p[0], z[3] - me.p[2]) < 160)
         .map((z) => [z[0], z[1], z[2], z[3], z[4], z[5], isNum(z[6]) ? z[6] : 0]);
       me.zs = new Map(l.filter((z) => z[5] !== 'dead').map((z) => [z[0], z]));
-      const json = JSON.stringify({ t: 'zs', id: c.id, l });
-      for (const p of m.players.values()) {
-        if (p === me || Math.hypot(p.p[0] - me.p[0], p.p[2] - me.p[2]) > 260) continue;
-        const q = clients.get(p.id);
-        if (q && q.ws.readyState === 1) q.ws.send(json);
-      }
+      tellZombies(m, me, l);
       break;
     }
     case 'zclaw': case 'zgrab': {
@@ -1776,7 +1910,7 @@ function comeOnline(c, back) {
   if (!o || o === c || typeof back.key !== 'string' || o.key !== back.key || !o.matchId || (o.log.length ? o.log[0].n > n + 1 : o.said !== n)) return false;
   const was = o.ws, t = now(); clients.delete(c.id); c.became = o; o.ws = c.ws; o.alive = true; const away = o.lost; o.lost = 0; if (was && was !== o.ws && was.terminate) try { was.terminate(); } catch { /* it's gone already */ }
   o.ws.send(JSON.stringify({ t: 'welcome', id: o.id, key: o.key, back: 1 }));
-  for (const l of o.log) if (l.n > n) o.ws.send(l.j.slice(0, -1) + ',"late":' + ((t - l.t) / 1000).toFixed(1) + '}');
+  o.zs = null; for (const l of o.log) if (l.n > n) o.ws.send(l.j.slice(0, -1) + ',"q":' + l.n + ',"late":' + ((t - l.t) / 1000).toFixed(1) + '}');
   o.ws.send('{"t":"caught"}');
   const m = matches.get(o.matchId); if (m && away) { bcast(m, { t: 'away', id: o.id, on: 0 }, o.id); tellVoices(m); }
   return true;
@@ -1786,15 +1920,13 @@ function disconnect(c) {
   leaveLines(c.id);
   clients.delete(c.id);
   leaveParty(c); leaveRoom(c);
-  updateQueue();
-  broadcastQueue();
+  queueNews();
 }
-let last = now();
 return {
   clients, matches, connect, disconnect, drop, message: onMessage,
   waiting: () => Object.values(lines).reduce((n, L) => n + heads(L), 0),
-  /** 15 times a second */
-  tick() { const t = now(), dt = Math.min(0.5, (t - last) / 1000); last = t; for (const m of [...matches.values()]) { try { tickMatch(m, dt); } catch (e) { if (!cfg.oops) throw e; cfg.oops(e, 'match ' + m.mode); } } }, // (trouble in one match doesn't stop the others)
+  /** 15 times a second. k, of: only every so many-th match, so a full server does its work evenly and not all at once */
+  tick(k = 0, of = 1) { const t = now(); if (stir) { stir = false; updateQueue(); if (t - told > 300) broadcastQueue(); else stir = true; } for (const m of [...matches.values()]) { if (of > 1 && m.no % of !== k) continue; const dt = Math.min(0.5, (t - m.at) / 1000); m.at = t; try { tickMatch(m, dt); } catch (e) { if (!cfg.oops) throw e; cfg.oops(e, 'match ' + m.mode); } } }, // (trouble in one match doesn't stop the others)
   /** once a second */
   second() { for (const c of [...clients.values()]) if (c.lost && now() - c.lost > HOLD) disconnect(c); updateQueue(); broadcastQueue(); },
 };
@@ -1806,6 +1938,14 @@ const http = require('http');
 const { WebSocketServer } = require('ws');
 const num = (k, d) => (process.env[k] === undefined || process.env[k] === '' ? d : Number(process.env[k]));
 const PORT = num('PORT', 8080);
+// ---- one processor core can only do so much, so on a bigger machine several of these run side by side: a doorman (this program), which
+// hands out the connections and keeps the ranks and the workshop, and one copy per core in which the matches are played.
+// Render says how many cores there are. Elsewhere: WORKERS=4 (or WORKERS=auto for all of them). With one core everything stays in one program.
+const fs = require('fs'), CORES = (() => { const l = [Number(process.env.RENDER_CPU_COUNT)]; try { const [q, per] = fs.readFileSync('/sys/fs/cgroup/cpu.max', 'utf8').trim().split(' '); l.push(Number(q) / Number(per)); } catch { /* not in a container */ } const k = l.filter((v) => v > 0); return k.length ? Math.min(...k) : 0; })();
+const WORKER = process.send && process.env.FS_WORKER !== undefined ? Number(process.env.FS_WORKER) : -1;
+const COPIES = Math.max(1, Math.min(8, process.env.WORKERS === 'auto' ? require('os').cpus().length : num('WORKERS', Math.floor(CORES + 0.01) || 1))), DOOR = WORKER < 0 && COPIES > 1;
+// Several servers: the game has their addresses in order (game.config.json), and each one says which it is: SERVER_NO=0, SERVER_NO=1 ...
+const FIRST = num('SERVER_NO', 0) * 8, PLACE = WORKER >= 0 || process.env.SERVER_NO !== undefined ? FIRST + Math.max(0, WORKER) : undefined, SHARE = Math.min(1, (CORES || COPIES) / COPIES) || 1;
 const FILL = num('BOTS', 20); // BOTS=0 switches the bots off
 // Ranks are signed with this, so nobody can write their own points. Set RANK_KEY on Render to a long word of your own and never change it.
 const RANK_KEY = process.env.RANK_KEY || 'fightersoul-ranks-1', ranks = new Map(), shop = new Map(), gone = new Set(); let saveT = null;
@@ -1829,7 +1969,7 @@ async function loadData() {
       else { const f = (await (await github('/gists/' + gistId)).json()).files[NAME]; unpack(f.truncated ? await (await github(f.raw_url)).text() : f.content); }
     } else return;
     if (GIST && store === 'starting') { lastSave = Date.now() + 60000; setTimeout(async () => { try { const f = (await (await github('/gists/' + gistId)).json()).files[NAME]; unpack(f.truncated ? await (await github(f.raw_url)).text() : f.content); } catch {} }, 90000); } // (during an update the old server saves for the last time a moment after this one has read the list)
-    store = 'saved'; console.log(`[data] ${shop.size} maps, ${ranks.size} ranks`);
+    store = 'saved'; if (DOOR) tellAll({ ranks: [...ranks] }); console.log(`[data] ${shop.size} maps, ${ranks.size} ranks`);
   } catch (e) { store = 'error'; console.log('[data] could not load: ' + e.message + '. Trying again'); setTimeout(loadData, 30000); }
 }
 /** Never before everything has been read: that would write an empty list over the real one. */
@@ -1840,55 +1980,129 @@ async function saveData(force) {
   catch (e) { dirty = true; store = 'retry'; console.log('[data] could not save: ' + e.message); }
   saving = false;
 }
-setInterval(() => saveData(false), 5000);
+if (WORKER < 0) setInterval(() => saveData(false), 5000);
 // Render says goodbye before it stops the server: save first
-for (const s of ['SIGTERM', 'SIGINT']) process.on(s, async () => { for (let i = 0; i < 40 && saving; i++) await new Promise((r) => setTimeout(r, 250)); await saveData(true); process.exit(0); });
-loadData();
+if (WORKER >= 0) for (const s of ['SIGTERM', 'SIGINT']) process.on(s, () => {}); // (the doorman says when)
+else for (const s of ['SIGTERM', 'SIGINT']) process.on(s, async () => { leaving = true; for (let i = 0; i < 40 && saving; i++) await new Promise((r) => setTimeout(r, 250)); await saveData(true); process.exit(0); });
 /** Something went wrong: say so in the log (not ten thousand times), and carry on. */
 const said = new Map(); function oops(e, where) { const k = String((e && e.stack) || e).split('\n').slice(0, 2).join(' '), n = (said.get(k) || 0) + 1; if (said.size > 200) said.clear(); said.set(k, n); if (n < 4 || n % 1000 === 0) console.error(`[error] ${where}: ${(e && e.stack) || e}${n > 1 ? ` (${n} times)` : ''}`); }
+/** A small packet, straight onto the line in one piece (the library writes its head and its body separately, which costs twice). */
+function wire(ws, w) {
+  const n = w.n, s = ws._socket; w.n = 0; if (!s || s.destroyed || ws.readyState !== 1) return;
+  const h = n < 126 ? 2 : 4, b = Buffer.allocUnsafe(h + n); b[0] = 0x82; if (h === 2) b[1] = n; else { b[1] = 126; b.writeUInt16BE(n, 2); } b.set(w.b.subarray(0, n), h); s.write(b);
+}
+const bans = new Map(); let total = null; const up = (m) => { try { process.send(m); } catch { /* the doorman is gone: so are we, in a moment */ } };
 const game = createGame(require('./weapons.json'), require('./characters.json'), {
   DISASTERS: process.env.DISASTERS !== '0', DIS_T: num('DIS_T', undefined), shop, gone, saveShop: () => { dirty = true; }, block: new Set((process.env.BLOCK_MAPS || '').toUpperCase().split(/[^A-Z]+/).filter(Boolean)), DIS_KIND: process.env.DIS_KIND, PREP: num('PREP', undefined), SEASON: process.env.SEASON || undefined, ranks,
-  hold: num('HOLD', 45), secret: () => require('crypto').randomBytes(12).toString('hex'), oops,
+  place: PLACE, bans, online: WORKER >= 0 ? () => total ?? clients.size : undefined,
+  relay: WORKER >= 0 ? (c, m) => up({ ask: c.id, n: c.name, p: c.pid, m }) : undefined, saveBan: WORKER >= 0 ? (pid, t) => up({ ban: [pid, t] }) : undefined, rankNews: WORKER >= 0 ? (pid, r) => up({ rank: [pid, r] }) : undefined,
+  wire, stuck: (ws) => ws._socket && ws._socket.writableLength > 60000, hold: DOOR ? 0 : num('HOLD', 45), secret: () => require('crypto').randomBytes(12).toString('hex'), oops,
   sign: (s) => require('crypto').createHmac('sha256', RANK_KEY).update(s).digest('hex').slice(0, 24),
-  saveRanks: () => { dirty = true; if (process.env.RANK_FILE && !saveT) saveT = setTimeout(() => { saveT = null; try { require('fs').writeFileSync(process.env.RANK_FILE, JSON.stringify([...ranks])); } catch {} }, 5000); },
+  saveRanks: (pid, r) => { if (WORKER >= 0) return up({ rank: [pid, r], save: 1 }); dirty = true; if (process.env.RANK_FILE && !saveT) saveT = setTimeout(() => { saveT = null; try { require('fs').writeFileSync(process.env.RANK_FILE, JSON.stringify([...ranks])); } catch {} }, 5000); },
   FILL, MODE_BOTS: FILL > 0, MIN_PLAYERS: FILL ? 1 : num('MIN_PLAYERS', 2), MAX_PLAYERS: num('MAX_PLAYERS', 100), COUNTDOWN: num('COUNTDOWN', FILL ? 15 : 10), TEAM_WAIT: num('TEAM_WAIT', 40), BOSS: process.env.BOSS !== '0', BOSS_T: num('BOSS_T', undefined), log: (...a) => console.log(...a),
 });
 const { clients, matches } = game;
-if (process.env.RANK_FILE) try { for (const [k, r] of JSON.parse(require('fs').readFileSync(process.env.RANK_FILE, 'utf8'))) ranks.set(k, r); } catch {}
+if (process.env.RANK_FILE && WORKER < 0) try { for (const [k, r] of JSON.parse(fs.readFileSync(process.env.RANK_FILE, 'utf8'))) ranks.set(k, r); } catch {}
+process.on('uncaughtException', (e) => oops(e, 'server')); process.on('unhandledRejection', (e) => oops(e, 'server')); // (a mistake somewhere must never end everybody's match)
+const wss = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 });
+const LIMIT = num('MAX_ONLINE', 0); // 0: as many as the machine can take (it notices by itself when it is getting too much)
 
-const server = http.createServer((req, res) => {
-  if (req.url === '/health' || req.url === '/') {
-    res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, game: 'FighterSoul', version: VERSION, teams: true, rooms: true, data: store, workshop: shop.size, rankKey: !!process.env.RANK_KEY, bots: FILL, online: clients.size, matches: matches.size, queue: game.waiting() }));
-    return;
-  }
-  res.writeHead(404);
-  res.end();
-});
+// ---- how busy this program is: 1 = everything it may use. Too busy: whoever is playing goes on playing, new people wait at the door
+// It learns what one player costs while playing, and counts everybody who is inside already, also those still waiting for their match.
+const load = { busy: 0, late: 0, sum: 0, n: 0, play: 0, cost: 0.0006 / SHARE }; let cpu0 = process.cpuUsage(), at0 = process.hrtime.bigint(), due = 0;
+function measure() { const u = process.cpuUsage(cpu0), t = process.hrtime.bigint(), s = Number(t - at0) / 1e9; cpu0 = process.cpuUsage(); at0 = t; load.busy += (Math.min(1.5, (u.user + u.system) / 1e6 / s / SHARE) - load.busy) * 0.3; load.late += (load.sum / (load.n || 1) - load.late) * 0.3; load.sum = load.n = 0;
+  let k = 0; for (const c of clients.values()) if (c.state === 'match') k++; if (k >= 40 && Math.abs(k - load.play) < k * 0.1 && load.busy > 0.05 && load.busy < 0.9) load.cost += (Math.max(load.busy / k, 0.0002 / SHARE) - load.cost) * 0.1; load.play = k; }
+const tired = (q, n) => n >= 20 && (Math.max(q.busy, q.play * q.cost) + Math.max(0, n - q.play) * q.cost > 0.85 || q.late > 8); // (late: how much longer than planned one beat takes on average, in thousandths of a second. 17 is planned)
+/** Who is let in: a new player, or somebody who comes back to a match (always). */
+const comesBack = (url) => /[?&][bm]=1/.test(url || ''); // (m: only looking at maps or ranks, which is hardly any work)
+const query = (url, k) => { const m = new RegExp('[?&]' + k + '=(\\d{1,3})(&|$)').exec(url || ''); return m ? Number(m[1]) : null; };
+/** No room: said in a way the game understands, and then the line is closed. The game tries the next server, or waits a little. */
+function sorry(ws) { try { ws.send('{"t":"full"}'); ws.close(4001, 'full'); } catch { /* gone already */ } }
 
-const wss = new WebSocketServer({ server, maxPayload: 16 * 1024 });
-wss.on('connection', (ws) => {
+/** Somebody is here: everything they say goes to the match engine. */
+function welcome(ws) {
   let c = game.connect(ws); const who = () => { if (c.became) c = c.became; return c; }; // (somebody whose line was gone carries on as who they were)
   const safe = (what, f) => { try { f(); } catch (e) { oops(e, what); } };
   ws.on('message', (data) => safe('message ' + String(data).slice(0, 60), () => game.message(who(), data.toString())));
   ws.on('close', () => safe('goodbye', () => { if (who().ws === ws) game.drop(c); }));
   ws.on('error', () => {}); // (nonsense, or far too long: that line is closed, everybody else plays on)
   ws.on('pong', () => { who().alive = true; });
-});
-setInterval(() => game.tick(), 1000 / 15);
-setInterval(() => { try { game.second(); } catch (e) { oops(e, 'second'); } }, 1000);
-process.on('uncaughtException', (e) => oops(e, 'server')); process.on('unhandledRejection', (e) => oops(e, 'server')); // (a mistake somewhere must never end everybody's match)
+}
+/** The heartbeat of the matches: 15 times a second each, but not all of them at the same moment. */
+function beat() {
+  let k = 0; due = performance.now(); setInterval(() => { const t = performance.now(); load.sum += Math.max(0, t - due - 17.5); load.n++; due = t; game.tick(k = (k + 1) % 4, 4); }, 1000 / 60);
+  setInterval(() => { try { game.second(); } catch (e) { oops(e, 'second'); } measure(); }, 1000);
+  setInterval(() => { for (const c of clients.values()) { if (c.lost) continue; if (!c.alive) { c.ws.terminate(); continue; } c.alive = false; try { c.ws.ping(); } catch {} } }, 15000); // drop dead connections
+}
 
-// drop dead connections
-setInterval(() => {
-  for (const c of clients.values()) {
-    if (c.lost) continue; if (!c.alive) { c.ws.terminate(); continue; }
-    c.alive = false;
-    try { c.ws.ping(); } catch {}
+// ---- the doorman: which copy takes whom, and what all of them have in common
+const staff = [], asks = new Map(), tellAll = (m, not) => { for (const w of staff) if (w && w.ok && w !== not) w.p.send(m, () => {}); };
+function hire(i) {
+  const w = (staff[i] = { i, ok: false, n: 0, m: 0, q: 0, busy: 0, late: 0, came: 0, play: 0, cost: 0.0006 / SHARE, p: require('child_process').fork(__filename, [], { env: { ...process.env, FS_WORKER: String(i), WORKERS: String(COPIES) } }) });
+  w.p.on('message', (m) => {
+    if (m.ready) { w.ok = true; w.p.send({ ranks: [...ranks], bans: [...bans] }); console.log(`[copy ${i}] ready`); }
+    else if (m.load) { Object.assign(w, m.load); w.came = 0; }
+    else if (m.rank) { ranks.set(m.rank[0], m.rank[1]); if (m.save) dirty = true; tellAll({ rank: m.rank }, w); }
+    else if (m.ban) { bans.set(m.ban[0], m.ban[1]); tellAll({ ban: m.ban }, w); }
+    else if (m.ask) { // the workshop and the map codes: one place for everybody
+      const k = i + ':' + m.ask; let c = asks.get(k); if (!c) { c = game.connect({ readyState: 1, send: (j) => { if (w.ok) w.p.send({ to: m.ask, j: String(j) }, () => {}); }, ping() {}, terminate() {} }); asks.set(k, c); } c.name = m.n; c.pid = m.p; c.heard = Date.now();
+      try { game.message(c, JSON.stringify(m.m)); } catch (e) { oops(e, 'workshop'); }
+    }
+  });
+  w.p.on('exit', (code) => { w.ok = false; if (leaving) return; console.log(`[copy ${i}] stopped (${code}): starting it again`); for (const [k, c] of asks) if (k.startsWith(i + ':')) { game.disconnect(c); asks.delete(k); } setTimeout(() => hire(i), 500); });
+  w.p.on('error', (e) => oops(e, 'copy ' + i));
+}
+let leaving = false;
+/** People should meet, so one copy fills up first, then the next; when all have plenty, the emptiest. */
+function pick(url) {
+  const s = query(url, 's'), own = s === null ? null : staff[s - FIRST]; if (own) return own.ok ? own : comesBack(url) ? null : undefined;
+  const back = comesBack(url), l = staff.filter((w) => w.ok && (back || !tired(w, w.n + w.came))); if (!back && LIMIT && staff.reduce((n, w) => n + w.n + w.came, 0) >= LIMIT) return null;
+  return l.find((w) => w.busy < 0.5 && w.came < 150 && w.n + w.came < 700) || l.sort((a, b) => a.busy + (a.n + a.came) / 2000 - b.busy - (b.n + b.came) / 2000)[0] || null;
+}
+
+const facts = () => { const c = DOOR ? staff.filter((w) => w.ok) : [{ n: clients.size, m: matches.size, q: game.waiting(), ...load, n: clients.size }], sum = (k) => c.reduce((n, w) => n + w[k], 0); return { online: sum('n'), matches: sum('m'), queue: sum('q'), copies: c.length, busy: c.map((w) => Math.round(w.busy * 100) + '%'), late: c.map((w) => Math.round(w.late)), full: !c.some((w) => !tired(w, w.n)) }; };
+const server = http.createServer((req, res) => {
+  if (/^\/(health)?(\?|$)/.test(req.url)) {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, game: 'FighterSoul', version: VERSION, teams: true, rooms: true, data: store, workshop: shop.size, rankKey: !!process.env.RANK_KEY, bots: FILL, ...facts(), place: PLACE }));
+    return;
   }
-}, 15000);
+  res.writeHead(404);
+  res.end();
+});
+server.on('upgrade', (req, socket, head) => {
+  socket.on('error', () => {});
+  if (!DOOR) return wss.handleUpgrade(req, socket, head, (ws) => { if (!comesBack(req.url) && query(req.url, 's') === null && (tired(load, clients.size) || (LIMIT && clients.size >= LIMIT))) { ws.on('error', () => {}); return sorry(ws); } welcome(ws); });
+  const go = (n) => {
+    if (socket.destroyed) return; if (!staff.some((w) => w && w.ok)) { if (n > 60) return socket.destroy(); setTimeout(() => go(n + 1), 250); return; } // (just started)
+    let w = pick(req.url); if (w === undefined) w = pick(''); if (!w) return wss.handleUpgrade(req, socket, head, (ws) => { ws.on('error', () => {}); sorry(ws); });
+    // from here on the copy listens, not the doorman: otherwise the first thing the player says can end up here, where nobody hears it
+    const h = socket._handle; if (!h) return; h.reading = false; h.readStop();
+    w.came++; w.p.send({ sock: { url: req.url, method: req.method, headers: req.headers }, head: head.toString('base64') }, socket, {}, (e) => { if (e) socket.destroy(); });
+  };
+  go(0);
+});
 
-server.on('error', (e) => { console.error('[error] could not start: ' + e.message); process.exit(1); });
-server.listen(PORT, () => console.log(`FighterSoul server listening on :${PORT}`));
+if (WORKER >= 0) {
+  // one of several: connections come from the doorman
+  process.on('message', (m, socket) => {
+    if (m.sock) { if (!socket) return; socket.on('error', () => {}); try { wss.handleUpgrade(m.sock, socket, Buffer.from(m.head, 'base64'), welcome); } catch (e) { oops(e, 'door'); socket.destroy(); } }
+    else if (m.to) { const c = clients.get(m.to); if (c && c.ws && c.ws.readyState === 1) c.ws.send(m.j); }
+    else if (m.rank) ranks.set(m.rank[0], m.rank[1]); else if (m.ban) bans.set(m.ban[0], m.ban[1]); else if (m.tot !== undefined) total = m.tot;
+    if (m.ranks) for (const [k, r] of m.ranks) ranks.set(k, r); if (m.bans) for (const [k, r] of m.bans) bans.set(k, r);
+  });
+  process.on('disconnect', () => process.exit(0));
+  setInterval(() => up({ load: { n: clients.size, m: matches.size, q: game.waiting(), busy: load.busy, late: load.late, play: load.play, cost: load.cost } }), 1000);
+  beat(); up({ ready: 1 });
+} else {
+  server.on('error', (e) => { console.error('[error] could not start: ' + e.message); process.exit(1); });
+  server.listen(PORT, () => console.log(`FighterSoul server listening on :${PORT}${DOOR ? `, ${COPIES} copies` : ''}`));
+  if (DOOR) {
+    for (let i = 0; i < COPIES; i++) hire(i);
+    setInterval(() => { tellAll({ tot: facts().online }); game.second(); for (const [k, c] of asks) if (Date.now() - c.heard > 10 * 60e3) { game.disconnect(c); asks.delete(k); } }, 1000);
+  } else beat();
+}
+
+if (WORKER < 0) loadData();
 
 module.exports = { server };
