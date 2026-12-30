@@ -3,7 +3,7 @@
 // and validates every shot so players can't simply send "I killed everyone".
 'use strict';
 
-const VERSION = '3.80'; // shown on /health, so you can see which version is really running
+const VERSION = '3.82'; // shown on /health, so you can see which version is really running
 
 //#core-begin  (everything up to #core-end also runs INSIDE the game, for playing without internet: tools/make-core.mjs copies it)
 function createGame(WEAPONS, CHARS, cfg) {
@@ -16,7 +16,7 @@ const log = cfg.log || (() => {});
 const BIOMES = ['meadow', 'autumn', 'desert', 'jungle', 'snow', 'dusk', 'rain', 'volcano', 'night', 'neon', 'west', 'city'];
 const SKINS = Object.keys(CHARS); // every character (incl. Season 2 battle pass ones)
 const HEX = /^#[0-9a-fA-F]{6}$/;
-const cleanLook = (l) => (l && HEX.test(l.outfit) && HEX.test(l.glow) && ['core', 'tactical', 'none', 'katana', 'jetpack', 'holo', 'wings', 'drone', 'treasure', 'barrel', 'anchor', 'wheel', 'parrot', 'flag'].includes(l.pack) ? { outfit: l.outfit, glow: l.glow, pack: l.pack, me: typeof l.me === 'string' && /^[a-z0-9_]{2,20}\.[a-z0-9_]{2,20}(\.\d{1,2}){8}$/.test(l.me) ? l.me : undefined } : undefined);
+const cleanLook = (l) => (l && HEX.test(l.outfit) && HEX.test(l.glow) && ['core', 'tactical', 'none', 'katana', 'jetpack', 'holo', 'wings', 'drone', 'treasure', 'barrel', 'anchor', 'wheel', 'parrot', 'flag'].includes(l.pack) ? { outfit: l.outfit, glow: l.glow, pack: l.pack, me: typeof l.me === 'string' && /^[a-z0-9_]{2,20}\.[a-z0-9_]{2,20}(\.\d{1,2}){8}$|^[fm](\.[a-z0-9]{1,14}){9}(\.\d{1,2}){10}$/.test(l.me) ? l.me : undefined } : undefined);
 
 let nextId = 1;
 const clients = new Map(); // id -> client
@@ -56,6 +56,7 @@ const MODES = {
   crazy: { teams: 2, total: 12, goal: 40, time: 300, back: 3, party: 6, as: 'tdm' }, // Crazy Day: a team match with the rule of the day
   // party games: nobody gets hurt, a swing only pushes
   lava: { total: 8, time: 150, party: 6, as: 'party', game: 'lava' }, // The Floor Is Lava: it rises, the last one standing wins
+  blocks: { total: 8, time: 240, party: 6, as: 'party', game: 'blocks' }, // Colour Blocks: stand on the colour that is called, the others fall
   race: { total: 8, time: 170, party: 6, as: 'party', game: 'race' }, // Obstacle Race
   tag: { total: 8, time: 200, party: 6, as: 'party', game: 'tag' }, // Hot Potato: pass the bomb on before it goes off
   soccer: { teams: 2, total: 6, goal: 5, time: 180, party: 3, as: 'party', game: 'soccer' }, // Car Soccer, three against three
@@ -70,7 +71,7 @@ const ruleOf = (at) => CRAZY[Math.floor(at / 86400e3) % CRAZY.length];
 const ARENAS = [[1000,"west",-250,-250],[1131,"west",-250,-250],[1262,"west",-250,-250],[3931,"city",-250,-250],[4062,"city",-250,-250],[6862,"desert",-150,-250],[6993,"desert",250,-250],[8816,"snow",-150,50],[8947,"snow",-250,-250],[10770,"meadow",250,-50],[12724,"autumn",-150,50],[13701,"jungle",50,150],[14678,"neon",250,-150],[14809,"neon",-150,-150],[16632,"volcano",-250,-250],[17609,"night",-250,-250],[17740,"night",-250,50],[19563,"dusk",-250,-50],[20540,"rain",-250,150]];
 const ARENA_SIZE = 400, ARENA_R = 72;
 
-const lines = { 1: null, 2: null, 3: null, 4: null, tdm: null, gun: null, oitc: null, surv: null, trust: null, heist: null, hide: null, crazy: null, lava: null, race: null, tag: null, soccer: null, season: null };
+const lines = { 1: null, 2: null, 3: null, 4: null, tdm: null, gun: null, oitc: null, surv: null, trust: null, heist: null, hide: null, crazy: null, blocks: null, lava: null, race: null, tag: null, soccer: null, season: null };
 for (const k of Object.keys(lines)) lines[k] = MODES[k] ? { key: k, mode: k, size: k === 'surv' ? 4 : 1, groups: [], at: null } : { key: k, mode: 'br', size: Number(k), groups: [], at: null };
 const heads = (L) => L.groups.reduce((n, g) => n + g.ids.length, 0);
 const TEAM_WAIT = cfg.TEAM_WAIT ?? 40; // seconds: after this, two groups play each other even if teams aren't full
@@ -140,7 +141,7 @@ function leaveParty(c) {
 }
 function onParty(c, msg) {
   if (!c.name || c.state === 'match') return;
-  const mode = ['surv', 'trust', 'heist', 'hide', 'crazy', 'lava', 'race', 'tag', 'soccer', 'season'].includes(msg.mode) ? msg.mode : 'br', size = mode === 'surv' ? 4 : mode === 'trust' ? 8 : mode !== 'br' ? MODES[mode].party : [2, 3, 4].includes(msg.size) ? msg.size : 2;
+  const mode = ['surv', 'trust', 'heist', 'hide', 'crazy', 'blocks', 'lava', 'race', 'tag', 'soccer', 'season'].includes(msg.mode) ? msg.mode : 'br', size = mode === 'surv' ? 4 : mode === 'trust' ? 8 : mode !== 'br' ? MODES[mode].party : [2, 3, 4].includes(msg.size) ? msg.size : 2;
   if (msg.a === 'leave') { leaveLines(c.id); if (c.state === 'queue') c.state = 'lobby'; leaveParty(c); return; }
   if (msg.a === 'create' || msg.a === 'join') {
     let code = String(msg.code || '').toUpperCase().replace(/[^A-Z]/g, '').slice(0, 4);
@@ -318,7 +319,7 @@ function killPlayer(m, victim, killer, why) {
   victim.diedAt = now();
   victim.hp = 0;
   victim.v = -1; victim.sv = -1; // out of the car they were in
-  victim.deaths++; victim.run = 0; if (killer && killer !== victim) { killer.run = (killer.run || 0) + 1; payBounty(m, victim, killer); }
+  victim.deaths++; victim.run = 0; if (killer && killer !== victim) { if (killer.perk === 'comeback' && killer.alive && !m.surv) killer.hp = Math.min(killer.maxHp, killer.hp + 30); killer.run = (killer.run || 0) + 1; payBounty(m, victim, killer); }
   if (m.M) return killedInMode(m, victim, killer, why);
   if (m.size === 1) victim.place = aliveCount(m) + 1;
   else { const left = aliveTeams(m); if (!left.has(victim.team)) for (const p of m.players.values()) if (p.team === victim.team) p.place = left.size + 1; } // (a team's place is settled when its last player is out)
@@ -832,15 +833,18 @@ function riseIf(m, p, c) {
 // ---- party games. Whoever is out is out; the games work out the obstacles, the server what counts (the same numbers are in src/game/party.ts)
 const seasonOf = (d) => { const m = d.getUTCMonth(); return m === 11 || m < 2 ? 'winter' : m < 5 ? 'spring' : m < 9 ? 'summer' : 'haunted'; };
 const SEASON_LOOK = { winter: 'snow', spring: 'meadow', summer: 'desert', haunted: 'night' };
-const PG_LOOK = { lava: 'h', race: 'a', tag: 'b', soccer: 'a' };
+const PG_LOOK = { blocks: 'a', lava: 'h', race: 'a', tag: 'b', soccer: 'a' };
 const lavaAt = (t) => (t < 4 ? -0.6 : t < 52 ? -0.6 + (t - 4) * 0.1125 : Math.min(9, 4.8 + (t - 52) * 0.006 + Math.max(0, t - 118) * 0.1));
+/** Colour Blocks: how long you get in round n, how long the other blocks are away, the break after it, and how high they are. */
+const BLOCKS = { high: 9, away: 2.6, rest: 1.3 };
+const blockTime = (n) => Math.max(1.9, 6.2 - n * 0.27);
 const RACE = [[-30, -2], [-30, 20], [-30, 42], [0, 42], [0, 2], [0, -22], [0, -42], [30, -42], [30, -20], [30, 21], [30, 43]];
 const PITCH = { x: 26, z: 38, goal: 7, high: 5.2, deep: 5, r: 1.9 };
 /** Where the players of a party game start. */
 function partySpot(game, i, team, n) {
   if (game === 'soccer') return { p: [[-9, 0, 9][n % 3], 0, team ? 22 : -22], yaw: team ? Math.PI : 0 };
   if (game === 'race') return { p: [-34.2 + (i % 4) * 2.8, 3, -44 + Math.floor(i / 4) * 2.6], yaw: 0 };
-  const a = (i / 8) * Math.PI * 2, r = game === 'lava' ? 18.5 : 15; return { p: [Math.sin(a) * r, 0, Math.cos(a) * r], yaw: a + Math.PI };
+  const a = (i / 8) * Math.PI * 2, r = game === 'lava' ? 18.5 : game === 'blocks' ? 9 : 15; return { p: [Math.sin(a) * r, game === 'blocks' ? BLOCKS.high : 0, Math.cos(a) * r], yaw: a + Math.PI };
 }
 function startParty(m, game, ids) {
   const G = (m.pg = { game, prep: cfg.PREP ?? 6, t: 0, out: 0, idle: 0, it: null, fuse: 0, round: 0, safe: null, done: 0, endIn: 0, ball: null, stop: 0 }), k = [0, 0];
@@ -866,6 +870,11 @@ function tickParty(m, dt) {
   G.t += dt;
   if ((G.sync = (G.sync || 0) - dt) <= 0) { G.sync = 3; bcast(m, { t: 'pg', a: 'time', s: +G.t.toFixed(2) }); }
   if (G.game === 'lava') { const y = lavaAt(G.t); for (const p of alive.sort(() => Math.random() - 0.5)) if (p.p[1] < y - 0.25) { killPlayer(m, p, null, 'lava'); if (m.over) return; } }
+  if (G.game === 'blocks') {
+    // whoever is below the blocks is out (the lowest first, so that the last one standing is the last one standing)
+    for (const p of alive.sort((a, b) => a.p[1] - b.p[1])) if (p.p[1] < BLOCKS.high - 4.5) { killPlayer(m, p, null, 'blocks'); if (m.over) return; }
+    if ((G.wait = (G.wait ?? 0.4) - dt) <= 0) { const T = +blockTime(G.round).toFixed(2); G.wait = T + BLOCKS.away + BLOCKS.rest; bcast(m, { t: 'pg', a: 'round', n: G.round++, s: 1 + Math.floor(Math.random() * 2e9), T }); }
+  }
   if (G.game === 'tag') {
     const it = G.it && m.players.get(G.it);
     if (!it || !it.alive || it.gone) { if ((G.wait = (G.wait ?? 1.5) - dt) <= 0) { G.wait = 2.5; G.of = G.fuse = Math.max(9, 21 - G.round++ * 1.7); if (alive.length) giveBomb(m, pickOf(alive).id, null); } }
@@ -880,7 +889,7 @@ function tickParty(m, dt) {
   }
   if (G.game === 'soccer') { tickBall(m, dt, all); if (m.over) return; }
   // no real person left in it: nobody has to wait for the bots to sort it out
-  if ((G.game === 'lava' || G.game === 'tag') && !humans(m).some((p) => p.alive)) { G.idle += dt; if (G.idle > 5) { const w = pickOf(alive); for (const p of alive) p.kills = Math.round(G.t); finish(m, w ? w.team : null); } }
+  if ((G.game === 'lava' || G.game === 'tag' || G.game === 'blocks') && !humans(m).some((p) => p.alive)) { G.idle += dt; if (G.idle > 5) { const w = pickOf(alive); for (const p of alive) p.kills = Math.round(G.t); finish(m, w ? w.team : null); } }
 }
 function partyRace(m, all) { const w = all.find((p) => p.pgDone === 1) || all.sort((a, b) => b.cp - a.cp)[0]; finish(m, w ? w.team : null); }
 /** The ball: cars push it, walls and floor bounce it, and behind the line it's a goal. */
@@ -1204,7 +1213,7 @@ function onMessage(c, raw) {
       c.pick = /^pick_[a-z0-9_]{2,24}$/.test(msg.pick) ? msg.pick : undefined;
       c.pid = pidOf(msg.vid);
       c.banner = /^banner_[a-z0-9_]{2,24}$/.test(msg.banner) ? msg.banner : undefined;
-      send(c, { t: 'welcome', id: c.id, online: clients.size, teams: true, modes: true, trust: true, voice: true, heist: true, rooms: true, party: true, shop: !!cfg.sign });
+      send(c, { t: 'welcome', id: c.id, online: clients.size, teams: true, modes: true, trust: true, voice: true, heist: true, rooms: true, party: true, blocks: true, shop: !!cfg.sign });
       loadRank(c, msg.rank);
       break;
     case 'queue':
