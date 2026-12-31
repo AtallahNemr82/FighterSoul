@@ -3,7 +3,7 @@
 // and validates every shot so players can't simply send "I killed everyone".
 'use strict';
 
-const VERSION = '3.94'; // shown on /health, so you can see which version is really running
+const VERSION = '3.95'; // shown on /health, so you can see which version is really running
 
 //#core-begin  (everything up to #core-end also runs INSIDE the game, for playing without internet: tools/make-core.mjs copies it)
 // ------------------------------------------------------------------ small updates
@@ -86,7 +86,7 @@ const MAX_PLAYERS = cfg.MAX_PLAYERS ?? 100;
 const COUNTDOWN = cfg.COUNTDOWN ?? 15; // seconds after MIN_PLAYERS join
 const MODE_BOTS = cfg.MODE_BOTS ?? true;
 const log = cfg.log || (() => {});
-const BIOMES = ['meadow', 'autumn', 'desert', 'jungle', 'snow', 'dusk', 'rain', 'volcano', 'night', 'neon', 'west', 'city'];
+const BIOMES = ['meadow', 'autumn', 'desert', 'jungle', 'snow', 'dusk', 'rain', 'volcano', 'night', 'neon', 'west', 'city', 'island', 'river'];
 const SKINS = Object.keys(CHARS); // every character (incl. Season 2 battle pass ones)
 const HEX = /^#[0-9a-fA-F]{6}$/;
 const cleanLook = (l) => (l && HEX.test(l.outfit) && HEX.test(l.glow) && ['core', 'tactical', 'none', 'katana', 'jetpack', 'holo', 'wings', 'drone', 'treasure', 'barrel', 'anchor', 'wheel', 'parrot', 'flag'].includes(l.pack) ? { outfit: l.outfit, glow: l.glow, pack: l.pack, me: typeof l.me === 'string' && /^[a-z0-9_]{2,20}\.[a-z0-9_]{2,20}(\.\d{1,2}){8}$|^[fm](\.[a-z0-9]{1,14}){9}(\.\d{1,2}){10}$/.test(l.me) ? l.me : undefined } : undefined);
@@ -148,8 +148,209 @@ const LADDER = ['rifle', 'hornet', 'tactical', 'falcon', 'lmg', 'revolver', 'dou
 /** One crazy rule a day, the same for everybody (days change at midnight UTC). The game has the same list in src/game/crazy.ts. */
 const CRAZY = ['moon', 'chicken', 'heads', 'road', 'bounce', 'golden', 'jets', 'coffee'];
 const ruleOf = (at) => CRAZY[Math.floor(at / 86400e3) % CRAZY.length];
+// <water> (made from app/src/game/water.ts by app/tools/make-water.mjs: change it there)
+const { Waters, waterOf } = (() => {
+function mulberry32(seed) {
+    let a = seed >>> 0;
+    return () => {
+        a = (a + 0x6d2b79f5) >>> 0;
+        let t = a;
+        t = Math.imul(t ^ (t >>> 15), t | 1);
+        t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+}
+const waterOf = (biome) => (biome === 'island' ? 'sea' : biome === 'river' ? 'river' : null);
+const WATER = -1.4;
+const FLOAT = WATER - 1.15;
+const DECK = WATER + 1.95;
+const smooth = (a, b, v) => { const t = Math.min(1, Math.max(0, (v - a) / (b - a))); return t * t * (3 - 2 * t); };
+const smax = (a, b, k) => { const h = Math.max(0, k - Math.abs(a - b)) / k; return Math.max(a, b) + h * h * k * 0.25; };
+const smin = (a, b, k) => -smax(-a, -b, k);
+class Waters {
+    constructor(kind, seed, S) {
+        this.kind = kind;
+        this.S = S;
+        this.falls = [];
+        this.pools = [];
+        this.isles = [];
+        this.streams = [];
+        this.tab = new Float32Array(1024);
+        this.turned = false;
+        this.bend = { o: 0, a1: 0, l1: 1, p1: 0, a2: 0, l2: 1, p2: 0 };
+        const rnd = mulberry32((Math.imul(seed ^ 0x3c6ef372, 0x9e3779b1) >>> 0) + 17);
+        for (let i = 0; i < 1024; i++)
+            this.tab[i] = rnd() * 2 - 1;
+        const spin = rnd() * Math.PI * 2, big = S >= 600;
+        if (kind === 'sea') {
+            this.isles.push({ x: Math.cos(spin) * S * 0.05, z: Math.sin(spin) * S * 0.05, r: S * 0.6 });
+            const n = 5 + Math.floor(rnd() * 2);
+            for (let i = 0; i < n; i++) {
+                const a = spin + ((i + rnd() * 0.4) / n) * Math.PI * 2, k = 1 / Math.max(Math.abs(Math.cos(a)), Math.abs(Math.sin(a))), d = S * (0.72 + rnd() * 0.08) * (0.82 + 0.18 * k);
+                this.isles.push({ x: Math.cos(a) * d, z: Math.sin(a) * d, r: S * (0.2 + rnd() * 0.07) });
+            }
+            for (let i = 0; i < (big ? 9 : 5); i++) {
+                const a = rnd() * Math.PI * 2, d = S * (0.55 + rnd() * 0.35);
+                this.isles.push({ x: Math.cos(a) * d, z: Math.sin(a) * d, r: 16 + rnd() * 22 });
+            }
+            for (let i = 0; i < (big ? 4 : 2); i++) {
+                const a = spin + 0.6 + (i / (big ? 4 : 2)) * Math.PI * 2 + rnd();
+                this.pools.push({ x: Math.cos(a) * S * 0.6, z: Math.sin(a) * S * 0.6, r: S * (0.1 + rnd() * 0.05) });
+            }
+            for (let i = 0; i < (big ? 2 : 1); i++) {
+                const a = spin + 2.4 + i * 2.9 + rnd() * 0.8, d = S * (0.2 + rnd() * 0.12), r = 26 + rnd() * 10, L = { x: Math.cos(a) * d, z: Math.sin(a) * d, r };
+                this.pools.push(L);
+                this.addFall(L, a);
+            }
+        }
+        else {
+            this.turned = rnd() < 0.5;
+            const B = this.bend;
+            B.o = (rnd() - 0.5) * S * 0.3;
+            B.a1 = S * (0.13 + rnd() * 0.05);
+            B.l1 = S * (0.26 + rnd() * 0.08);
+            B.p1 = rnd() * 6.28;
+            B.a2 = 16 + rnd() * 12;
+            B.l2 = 58 + rnd() * 22;
+            B.p2 = rnd() * 6.28;
+            const u = (rnd() - 0.5) * S * 0.7;
+            this.pools.push({ ...this.at(u, this.mid(u)), r: 40 + rnd() * 16 });
+            if (big) {
+                const q = u > 0 ? u - S * 0.75 : u + S * 0.75;
+                this.pools.push({ ...this.at(q, this.mid(q)), r: 46 + rnd() * 20 });
+            }
+            let side = rnd() < 0.5 ? 1 : -1;
+            for (let i = 0; i < (big ? 5 : 2); i++, side = -side) {
+                const u0 = S * (big ? [-0.72, -0.36, 0.02, 0.4, 0.74][i] : [-0.42, 0.45][i]) + (rnd() - 0.5) * S * 0.12, u1 = u0 + (rnd() - 0.5) * S * 0.14, v0 = this.mid(u0), v1 = Math.max(-S * 0.72, Math.min(S * 0.72, v0 + side * S * (0.4 + rnd() * 0.12)));
+                const pts = [], w1 = 10 + rnd() * 12, p = rnd() * 6.28;
+                for (let k = 0; k <= 12; k++) {
+                    const t = k / 12, q = Math.sin(t * 7 + p) * w1 * Math.sin(t * Math.PI), P = this.at(u0 + (u1 - u0) * t + q, v0 + (v1 - v0) * t);
+                    pts.push([P.x, P.z]);
+                }
+                this.streams.push({ pts, w: 6.5 + rnd() * 2 });
+                const end = pts[12], a = Math.atan2(end[1] - pts[10][1], end[0] - pts[10][0]), L = { x: end[0], z: end[1], r: 20 + rnd() * 7 };
+                this.pools.push(L);
+                this.addFall(L, a);
+            }
+        }
+    }
+    addFall(L, a) { const cx = Math.cos(a), cz = Math.sin(a); this.falls.push({ x: L.x + cx * (L.r - 1.5), z: L.z + cz * (L.r - 1.5), dx: -cx, dz: -cz, h: 11 + (Math.abs(this.tab[7]) * 4), w: 13 }); }
+    at(u, v) { return this.turned ? { x: u, z: v } : { x: v, z: u }; }
+    mid(u) { const B = this.bend; return B.o + B.a1 * Math.sin(u / B.l1 + B.p1) + B.a2 * Math.sin(u / B.l2 + B.p2); }
+    n(x, z) {
+        const i = Math.floor(x), j = Math.floor(z), f = x - i, g = z - j, u = f * f * (3 - 2 * f), v = g * g * (3 - 2 * g), T = this.tab, h = (p, q) => T[(Math.imul(p, 73) + Math.imul(q, 179)) & 1023];
+        const a = h(i, j), b = h(i + 1, j), c = h(i, j + 1), d = h(i + 1, j + 1);
+        return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v;
+    }
+    shore(x, z) {
+        if (this.kind === 'sea') {
+            const wx = x + 24 * this.n(x / 105 + 3.1, z / 105) + 8 * this.n(x / 34, z / 34 + 9.7), wz = z + 24 * this.n(x / 105 - 7.7, z / 105 + 21.3) + 8 * this.n(x / 34 + 5.3, z / 34 - 4.1);
+            let s = -1e3;
+            for (const I of this.isles) {
+                const q = I.r - Math.hypot(wx - I.x, wz - I.z);
+                s = s < -900 ? q : smax(s, q, 26);
+            }
+            const calm = this.calm(x, z), ax = x + (wx - x) * calm, az = z + (wz - z) * calm;
+            for (const P of this.pools)
+                s = smin(s, Math.hypot(ax - P.x, az - P.z) - P.r, 14);
+            return smin(s, this.S - Math.max(Math.abs(x), Math.abs(z)) - 34 + 9 * this.n(x / 41, z / 41 + 60), 20);
+        }
+        const calm = this.calm(x, z), ax = x + 5 * calm * this.n(x / 23, z / 23), az = z + 5 * calm * this.n(x / 23 + 40, z / 23 - 13);
+        const u = this.turned ? ax : az, v = this.turned ? az : ax, B = this.bend, c = this.mid(u), k = (B.a1 / B.l1) * Math.cos(u / B.l1 + B.p1) + (B.a2 / B.l2) * Math.cos(u / B.l2 + B.p2);
+        let s = Math.abs(v - c) / Math.sqrt(1 + k * k) - ((this.S >= 600 ? 20 : 15) + 4 * Math.sin(u / 71 + B.p2));
+        for (const T of this.streams)
+            s = smin(s, this.along(T, ax, az) - T.w, 9);
+        for (const P of this.pools)
+            s = smin(s, Math.hypot(ax - P.x, az - P.z) - P.r, 12);
+        return s;
+    }
+    calm(x, z) { let k = 1; for (const f of this.falls)
+        k = Math.min(k, smooth(16, 60, Math.hypot(x - f.x, z - f.z))); return k; }
+    along(T, x, z) {
+        let d = 1e9;
+        for (let i = 1; i < T.pts.length; i++) {
+            const [ax, az] = T.pts[i - 1], [bx, bz] = T.pts[i], ux = bx - ax, uz = bz - az, t = Math.max(0, Math.min(1, ((x - ax) * ux + (z - az) * uz) / (ux * ux + uz * uz)));
+            d = Math.min(d, Math.hypot(x - ax - ux * t, z - az - uz * t));
+        }
+        return d;
+    }
+    lift(x, z) {
+        let h = 0;
+        for (const f of this.falls) {
+            const px = x - f.x, pz = z - f.z, back = -(px * f.dx + pz * f.dz), side = Math.abs(px * f.dz - pz * f.dx);
+            if (back < 0 || back > 95 || side > 48)
+                continue;
+            h = Math.max(h, f.h * smooth(0.5, 5.5, back) * (1 - smooth(17, 46, side)) * (1 - smooth(32, 92, back)));
+        }
+        return h;
+    }
+    margin(x, z) { let s = this.shore(x, z); for (const f of this.falls)
+        s = Math.min(s, Math.hypot(x - f.x, z - f.z) - 62); return s; }
+    flow(x, z) {
+        if (this.kind === 'sea')
+            return [0, 0];
+        let bx = 0, bz = 0, bd = 1e9;
+        for (const T of this.streams)
+            for (let i = 1; i < T.pts.length; i++) {
+                const [ax, az] = T.pts[i - 1], [cx, cz] = T.pts[i], ux = cx - ax, uz = cz - az, L = Math.hypot(ux, uz), t = Math.max(0, Math.min(1, ((x - ax) * ux + (z - az) * uz) / (L * L))), d = Math.hypot(x - ax - ux * t, z - az - uz * t) - T.w;
+                if (d < bd) {
+                    bd = d;
+                    bx = -ux / L;
+                    bz = -uz / L;
+                }
+            }
+        const u = this.turned ? x : z, v = this.turned ? z : x, B = this.bend, k = (B.a1 / B.l1) * Math.cos(u / B.l1 + B.p1) + (B.a2 / B.l2) * Math.cos(u / B.l2 + B.p2), q = Math.sqrt(1 + k * k), d = Math.abs(v - this.mid(u)) / q - 15;
+        const m = smooth(-8, 8, bd - d), P = this.at(1 / q, k / q);
+        let fx = bx * (1 - m) + P.x * m, fz = bz * (1 - m) + P.z * m, sp = 1;
+        for (const L of this.pools)
+            sp = Math.min(sp, 0.25 + 0.75 * smooth(L.r * 0.6, L.r + 14, Math.hypot(x - L.x, z - L.z)));
+        const l = Math.hypot(fx, fz) || 1;
+        return [(fx / l) * sp, (fz / l) * sp];
+    }
+    dry(x, z, pad = 5) {
+        const M = this.S - 6;
+        if (this.shore(x, z) >= pad)
+            return [x, z];
+        for (let r = 4; r < this.S * 2; r += r < 60 ? 4 : 12) {
+            let b = null, bs = pad;
+            for (let k = 0, n = Math.max(12, Math.round(r / 3)); k < n; k++) {
+                const a = (k / n) * 6.2832, X = x + Math.cos(a) * r, Z = z + Math.sin(a) * r;
+                if (Math.abs(X) > M || Math.abs(Z) > M)
+                    continue;
+                const s = this.shore(X, Z);
+                if (s >= bs) {
+                    bs = s;
+                    b = [X, Z];
+                }
+            }
+            if (b)
+                return b;
+        }
+        return [x, z];
+    }
+    ground(x, z, land) {
+        const s = this.shore(x, z);
+        if (this.kind === 'sea') {
+            if (s <= 0)
+                return WATER + Math.max(-6.2, s * 0.1 - Math.max(0, -s - 14) * 0.05);
+            const k = smooth(9, 74, s);
+            return (WATER + Math.min(2.6, s * 0.1)) * (1 - k) + (land * 0.92 + 1.1) * k + this.lift(x, z);
+        }
+        if (s <= 0)
+            return WATER + Math.max(-3.4, s * 0.45);
+        const k = smooth(4, 36, s);
+        return (WATER + Math.min(2.0, s * 0.24)) * (1 - k) + Math.max(0.35, land) * k + this.lift(x, z);
+    }
+}
+return { Waters, waterOf };
+})();
+// </water>
+/** A dry spot at or close to p (maps without water: p itself). */
+const dryAt = (m, p, pad = 5) => { if (!m.water) return p; const [x, z] = m.water.dry(p[0], p[2], pad); return [x, p[1], z]; };
+/** The middle of the gas circle, drawn towards the land: a fight ends on a beach, not at sea. */
+const towardsLand = (m, s) => { if (!m.water) return; const [x, z] = m.water.dry(s.cx, s.cz, Math.min(24, s.r * 0.4)), d = Math.hypot(x - s.cx, z - s.cz), k = d > 0.1 ? Math.min(1, (s.r * 0.22) / d) : 0; s.cx += (x - s.cx) * k; s.cz += (z - s.cz) * k; };
 /** Towns where the small modes are played: [seed, biome, x, z] (made with sim/arenas.ts, so the server knows where they are). */
-const ARENAS = [[1000,"west",-250,-250],[1131,"west",-250,-250],[1262,"west",-250,-250],[3931,"city",-250,-250],[4062,"city",-250,-250],[6862,"desert",-150,-250],[6993,"desert",250,-250],[8816,"snow",-150,50],[8947,"snow",-250,-250],[10770,"meadow",250,-50],[12724,"autumn",-150,50],[13701,"jungle",50,150],[14678,"neon",250,-150],[14809,"neon",-150,-150],[16632,"volcano",-250,-250],[17609,"night",-250,-250],[17740,"night",-250,50],[19563,"dusk",-250,-50],[20540,"rain",-250,150]];
+const ARENAS = [[1000,"west",-250,-250],[1131,"west",-250,-250],[1262,"west",-250,-250],[3931,"city",-250,-250],[4062,"city",-250,-250],[6862,"desert",-150,-250],[6993,"desert",250,-250],[8816,"snow",-150,50],[8947,"snow",-250,-250],[10770,"meadow",250,-50],[12724,"autumn",-150,50],[13701,"jungle",50,150],[14678,"neon",250,-150],[14809,"neon",-150,-150],[16632,"volcano",-250,-250],[17609,"night",-250,-250],[17740,"night",-250,50],[19563,"dusk",-250,-50],[20540,"rain",-250,150],[21517,"island",-150,50],[21648,"island",50,-150],[21779,"island",-50,150],[24579,"river",50,150],[24710,"river",50,-150],[24972,"river",-150,-50]];
 const ARENA_SIZE = 400, ARENA_R = 72;
 
 const lines = { 1: null, 2: null, 3: null, 4: null, tdm: null, gun: null, oitc: null, surv: null, trust: null, heist: null, hide: null, crazy: null, blocks: null, lava: null, race: null, tag: null, soccer: null, season: null };
@@ -285,7 +486,7 @@ function shareBots(m) {
 
 function startMatch(teams, size = 1, mode = 'br', room = null) {
   teams = teams.map((t) => [...t]);
-  const M = MODES[mode], rule = room ? room.rule || undefined : mode === 'crazy' ? cfg.RULE || ruleOf(Date.now()) : undefined; const season = mode === 'season' ? cfg.SEASON || seasonOf(new Date()) : undefined, game = M && M.game; const map = game ? 'FS1' + PG_LOOK[game] + '576A' : room && M && room.map ? room.map : null;
+  const M = MODES[mode], rule = room ? room.rule || undefined : mode === 'crazy' ? cfg.RULE || ruleOf(Date.now()) : undefined; const season = mode === 'season' ? cfg.SEASON || seasonOf(new Date()) : undefined, game = M && M.game; const map = game ? 'FS1' + PG_LOOK[game][Math.floor(Math.random() * PG_LOOK[game].length)] + '576A' : room && M && room.map ? room.map : null;
   const FILL_ = room ? (room.bots ? FILL || 20 : 0) : FILL, BOTS_ = room ? room.bots : MODE_BOTS; if (M && M.as) mode = M.as;
   const real = teams.flat(), info = new Map(real.map((id) => [id, clients.get(id)]));
   const id = 'm' + nextId++;
@@ -323,13 +524,17 @@ function startMatch(teams, size = 1, mode = 'br', room = null) {
   // half-width in metres, in whole 100 m map blocks: 2 players = 800 m across, 24+ players = 1.8 km (20 x the old area).
   // With bots a match is smaller, so there is always somebody to fight.
   const mapSize = map ? (M && M.half) || MAP_HALF : M ? ARENA_SIZE : FILL_ && real.length < 30 ? 400 : Math.min(900, 50 * Math.round((4.47 * (80 + n * 5)) / 50));
+  const seed = arena ? arena[0] : Math.floor(Math.random() * 1e9), biome = arena ? arena[1] : cfg.BIOME || BIOMES[Math.floor(Math.random() * BIOMES.length)];
+  const water = !map && waterOf(biome) ? new Waters(waterOf(biome), seed, mapSize) : null, sea = !!water && water.kind === 'sea';
   // where people start: a ring that grows with the lobby, so two friends can find each other on a map this big
-  const ring = M ? (M.coop ? 5 : mode === 'trust' ? 7 : map ? 32 : ARENA_R * 0.72) : Math.min(mapSize * 0.7, 42 + 10 * n);
-  const space = Math.max(0, mapSize - ring - 40);
+  const ring = M ? (M.coop ? 5 : mode === 'trust' ? 7 : map ? 32 : ARENA_R * 0.72) : Math.min(mapSize * (sea ? 0.5 : 0.7), 42 + 10 * n);
+  const space = Math.max(0, mapSize - ring - 40) * (sea ? 0.35 : 1);
   const mk = mode === 'heist' ? ARENA_SIZE - M.r - 10 : ARENA_SIZE, crew = Math.random() < 0.5 ? 0 : 1; // (Getaway needs room for the chase)
-  const mid = arena ? [Math.max(-mk, Math.min(mk, arena[2])), Math.max(-mk, Math.min(mk, arena[3]))] : [(Math.random() * 2 - 1) * space, (Math.random() * 2 - 1) * space];
-  const seed = arena ? arena[0] : Math.floor(Math.random() * 1e9);
-  const players = new Map();
+  let mid = arena ? [Math.max(-mk, Math.min(mk, arena[2])), Math.max(-mk, Math.min(mk, arena[3]))] : [(Math.random() * 2 - 1) * space, (Math.random() * 2 - 1) * space];
+  if (water && !arena) { // (somewhere with as much land as possible all round)
+    let best = -1; for (let i = 0; i < 14; i++) { const c = [(Math.random() * 2 - 1) * space, (Math.random() * 2 - 1) * space]; let q = Math.random() * 0.5; for (let k = 0; k < 24; k++) { const r = ring * (k % 3 + 1) / 3, a = k * 0.2618 * 2.4; if (water.shore(c[0] + Math.sin(a) * r, c[1] + Math.cos(a) * r) > 8) q++; } if (q > best) { best = q; mid = c; } }
+  }
+  const players = new Map(), taken = [];
   const startAngle = Math.random() * Math.PI * 2;
   ids.forEach((cid) => {
     const c = info.get(cid);
@@ -337,7 +542,12 @@ function startMatch(teams, size = 1, mode = 'br', room = null) {
     const T = teamOf.get(cid), a = startAngle + (T.k / teams.length) * Math.PI * 2;
     const r = mode === 'heist' ? (T.k === crew ? 9 : 62) : mode === 'hide' ? (T.k ? 4 : 16) : n > 12 && !M ? ring * Math.sqrt(0.08 + 0.92 * ((T.k * 0.618034) % 1)) : ring; // big lobbies fill the circle, small ones stand round it
     const off = (T.i - (T.n - 1) / 2) * 3;
-    const p = [mid[0] + Math.sin(a) * r + Math.cos(a) * off, 0, mid[1] + Math.cos(a) * r - Math.sin(a) * off];
+    let p = [mid[0] + Math.sin(a) * r + Math.cos(a) * off, 0, mid[1] + Math.cos(a) * r - Math.sin(a) * off];
+    if (water) for (let i = 0; i < 12; i++) { // nobody starts in the water, or on top of somebody from another team
+      const b = a + (i % 2 ? 1 : -1) * Math.ceil(i / 2) * 0.13, q = r * (1 - i * 0.03), w = water.dry(mid[0] + Math.sin(b) * q + Math.cos(b) * off, mid[1] + Math.cos(b) * q - Math.sin(b) * off, 5); p = [w[0], 0, w[1]];
+      if (!taken.some((o) => Math.hypot(o[0] - w[0], o[1] - w[1]) < (o[2] === T.k ? 1.6 : M ? 4 : 14))) break;
+    }
+    taken.push([p[0], p[2], T.k]);
     if (!c.bot) { c.state = 'match'; c.matchId = id; c.box = c.zs = null; }
     const C = CHARS[c.skin] || CHARS.kade;
     players.set(cid, {
@@ -352,7 +562,7 @@ function startMatch(teams, size = 1, mode = 'br', room = null) {
   });
   const m = {
     room: room ? room.code : null, only: (M && M.only) || (room && mode === 'tdm' && room.only) || null, pg: null, season, map, dis: room ? (room.dis ? { t: 35, n: 0 } : null) : mode === 'br' && cfg.DISASTERS !== false ? { t: cfg.DIS_T ?? 80 + Math.random() * 70, n: 0 } : null, bounty: null, hide: null,
-    id, seed, mapSize, mode, M, arena: arena ? { x: mid[0], z: mid[1], r: M.r || ARENA_R } : null, biome: arena ? arena[1] : BIOMES[Math.floor(Math.random() * BIOMES.length)],
+    id, seed, mapSize, mode, M, arena: arena ? { x: mid[0], z: mid[1], r: M.r || ARENA_R } : null, biome: arena ? arena[1] : biome, water,
     size, players, started: now(), over: false, left: M && M.time ? M.time : 0, score: [0, 0], shareT: 0, secT: 0,
     taken: new Set(), chests: new Set(), vaults: new Set(), racks: new Set(), masks: new Map(), supers: 0, wrecks: new Set(), // loot is shared: each item / chest / suit once
     boss: null, bossT: mode === 'br' && cfg.BOSS !== false && !room ? (cfg.BOSS_T ?? 75 + Math.random() * 45) : 0,
@@ -361,6 +571,7 @@ function startMatch(teams, size = 1, mode = 'br', room = null) {
       ? { cx: mid[0], cz: mid[1], r: mode === 'heist' ? 700 : M.r || ARENA_R, fromR: M.r || ARENA_R, toR: mode === 'heist' ? 700 : M.r || ARENA_R, state: 'arena', t: 9999, dur: 20, phase: 4, tick: 1 }
       : { cx: mid[0] + (Math.random() - 0.5) * ring * 0.8, cz: mid[1] + (Math.random() - 0.5) * ring * 0.8, r: mapSize * 1.5, fromR: 0, toR: 0, state: 'wait', t: 45 + Math.round(mapSize * 0.05), dur: 20, phase: 0, tick: 1 },
   };
+  if (water && !arena) { const [x, z] = water.dry(m.storm.cx, m.storm.cz, 24); m.storm.cx = x; m.storm.cz = z; }
   matches.set(id, m); m.no = nextId; m.at = now(); { let k = 0; for (const p of players.values()) p.ix = k++; }
   for (const p of players.values()) if (p.bot) p.host = hostFor(m, p.p, null);
   if (mode === 'gun' || mode === 'oitc') for (const p of players.values()) if (!p.bot) p.allowed = new Set([mode === 'gun' ? LADDER[0] : 'pistol', 'pickaxe']);
@@ -524,6 +735,7 @@ function comeBack(m, p, swap = false) {
     if (near) { const d = swap ? (p.team === H.crew ? 9 : 62) + Math.random() * 6 : 45 + Math.random() * 40; at[0] = near[0] + Math.sin(a) * d; at[2] = near[1] + Math.cos(a) * d; const o = Math.hypot(at[0] - m.arena.x, at[2] - m.arena.z), k = Math.min(1, (m.arena.r - 12) / (o || 1)); at[0] = m.arena.x + (at[0] - m.arena.x) * k; at[2] = m.arena.z + (at[2] - m.arena.z) * k; }
     let q = 999; for (const o of m.players.values()) if (o.alive && o !== p && !friends(m, o, p)) q = Math.min(q, Math.hypot(o.p[0] - at[0], o.p[2] - at[2]));
     if (m.map) { at[0] = Math.max(-42, Math.min(42, at[0])); at[2] = Math.max(-42, Math.min(42, at[2])); }
+    else if (m.water) { const w = dryAt(m, at, 4); at[0] = w[0]; at[2] = w[2]; }
     if (q > bs) { bs = q; best = at; }
   }
   if (p.jugg) { const C = CHARS[p.skin] || CHARS.kade; p.jugg = null; p.maxHp = C.hp; p.maxSh = 100; p.armor = C.armor; p.allowed = p.before || p.allowed; } // (the suit is gone)
@@ -777,7 +989,7 @@ function onReport(c, msg, t) {
 }
 
 // ---- the giant bosses: the server keeps the health; the nearest player's game moves it, everybody's game works out what hits THEM
-const BOSS_OF = { desert: 'scorpion', west: 'scorpion', jungle: 'scorpion', city: 'mech', neon: 'mech', rain: 'mech', night: 'mech', snow: 'frost', volcano: 'magma', meadow: 'golem', autumn: 'golem', dusk: 'golem' };
+const BOSS_OF = { desert: 'scorpion', west: 'scorpion', jungle: 'scorpion', city: 'mech', neon: 'mech', rain: 'mech', night: 'mech', snow: 'frost', volcano: 'magma', meadow: 'golem', autumn: 'golem', dusk: 'golem', island: 'scorpion', river: 'golem' };
 function spawnBoss(m, at, hp) {
   const kind = BOSS_OF[m.biome] || 'golem';
   m.boss = { kind, hp, max: hp, p: at, yaw: 0, host: hostFor(m, at, null), told: 0, since: now() };
@@ -922,7 +1134,7 @@ function payBounty(m, victim, killer) {
 const DIS = { tornado: 38, flood: 42, quake: 16 };
 function tickDisaster(m, dt) {
   const D = m.dis; D.t -= dt; if (D.t > 0) return;
-  const l = Object.keys(DIS).filter((k) => k !== D.last && !(m.map && k === 'flood')), k = cfg.DIS_KIND || pickOf(l), s = m.storm, R = m.arena ? m.arena.r : s.r;
+  const l = Object.keys(DIS).filter((k) => k !== D.last && !((m.map || m.biome === 'island' || m.biome === 'river') && k === 'flood')), k = cfg.DIS_KIND || pickOf(l), s = m.storm, R = m.arena ? m.arena.r : s.r;
   D.n++; D.last = k; D.t = DIS[k] + (m.arena ? 40 : 95 + Math.random() * 60); if (!m.arena && (D.n > 3 || s.r < 40)) { m.dis.t = 1e9; if (s.r < 40) return; }
   D.now = { k, end: now() + (DIS[k] + 5) * 1000 };
   bcast(m, { t: 'dis', k, s: DIS[k], at: [+s.cx.toFixed(1), +s.cz.toFixed(1)], r: +Math.min(R, 170).toFixed(1), a: +(Math.random() * 6.28).toFixed(3), n: D.n });
@@ -988,7 +1200,7 @@ function onSoul(c, m, p, msg, t) {
 /** Enough people scared: back in your own body, where the soul was. Once a match. */
 function riseIf(m, p, c) {
   const S = p.soul; if (!S || S.e < 100 || p.risen || m.over || p.alive) return;
-  p.risen = true; p.soul = null; const s = m.storm, d = Math.hypot(S.p[0] - s.cx, S.p[2] - s.cz), k = d > s.r * 0.85 ? (s.r * 0.8) / (d || 1) : 1, at = [s.cx + (S.p[0] - s.cx) * k, 0, s.cz + (S.p[2] - s.cz) * k];
+  p.risen = true; p.soul = null; const s = m.storm, d = Math.hypot(S.p[0] - s.cx, S.p[2] - s.cz), k = d > s.r * 0.85 ? (s.r * 0.8) / (d || 1) : 1, at = dryAt(m, [s.cx + (S.p[0] - s.cx) * k, 0, s.cz + (S.p[2] - s.cz) * k], 4);
   const C = CHARS[p.skin] || CHARS.kade; p.jugg = null; p.maxHp = C.hp; p.maxSh = 100; p.armor = C.armor; p.allowed = new Set([c.weapon, C.weapon, 'shotgun', 'rifle', 'pistol', 'pickaxe'].filter(START));
   p.burn = null; p.mask = null; p.v = p.sv = -1; p.alive = true; p.turn = 0; p.hp = Math.round(p.maxHp * 0.75); p.sh = 25; p.p = at; p.hist = [{ t: now(), p: at }]; p.lastHurt = now(); p.safe = now() + 2500; p.warp = now() + 3000; p.w = 'rifle';
   for (const q of m.players.values()) if (q === p || (m.size > 1 && q.team === p.team)) q.place = 0;
@@ -997,8 +1209,8 @@ function riseIf(m, p, c) {
 
 // ---- party games. Whoever is out is out; the games work out the obstacles, the server what counts (the same numbers are in src/game/party.ts)
 const seasonOf = (d) => { const m = d.getUTCMonth(); return m === 11 || m < 2 ? 'winter' : m < 5 ? 'spring' : m < 9 ? 'summer' : 'haunted'; };
-const SEASON_LOOK = { winter: 'snow', spring: 'meadow', summer: 'desert', haunted: 'night' };
-const PG_LOOK = { blocks: 'a', lava: 'h', race: 'a', tag: 'b', soccer: 'a' };
+const SEASON_LOOK = { winter: 'snow', spring: 'meadow', summer: 'island', haunted: 'night' };
+const PG_LOOK = { blocks: 'amn', lava: 'h', race: 'amn', tag: 'bmn', soccer: 'amn' }; // (one of these at random: a meadow, an autumn wood, a beach, an islet in a river)
 const lavaAt = (t) => (t < 4 ? -0.6 : t < 52 ? -0.6 + (t - 4) * 0.1125 : Math.min(9, 4.8 + (t - 52) * 0.006 + Math.max(0, t - 118) * 0.1));
 /** Colour Blocks: how long you get in round n, how long the other blocks are away, the break after it, and how high they are. */
 const BLOCKS = { high: 9, away: 2.6, rest: 1.3 };
@@ -1104,7 +1316,7 @@ function onPartyGame(m, p, msg, t) {
 // ---- private rooms: a code, and your own rules
 const rooms = new Map(), MAP_HALF = 50, ROOM_MAX = 20, ONLY = ['pistol', 'revolver', 'shotgun', 'sniper', 'smg', 'pickaxe', 'rail', 'disc', 'popper'];
 const hashOf = (s) => { let h = 2166136261; for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619) >>> 0; return h; };
-const isMap = (s) => typeof s === 'string' && /^FS1[a-l][0-9A-Za-z]{3,3000}$/.test(s);
+const isMap = (s) => typeof s === 'string' && /^FS1[a-n][0-9A-Za-z]{3,3000}$/.test(s);
 // With several processes or servers, a code itself says where its room or team lives (one of 64 places), so friends always end up together.
 const placeOf = (s) => { let h = 7; for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i) * 17) % 4093; return h % 64; }, here = (s) => cfg.place === undefined || placeOf(s) === cfg.place;
 const newCode = (n, has) => { let c; do c = Array.from({ length: n }, () => LETTERS[Math.floor(Math.random() * LETTERS.length)]).join(''); while (!here(c) || has(c)); return c; };
@@ -1273,7 +1485,7 @@ function tickMatch(m, dt) {
   if (m.dis) tickDisaster(m, dt);
   if (m.hide) { tickHide(m, dt); if (m.over) return; }
   if (m.pg) { tickParty(m, dt); if (m.over) return; }
-  if (m.bossT > 0 && !m.over) { m.bossT -= dt; if (m.bossT <= 0) { const a = Math.random() * 6.28, r = Math.min(m.storm.r * 0.3, 90); spawnBoss(m, [m.storm.cx + Math.sin(a) * r, 0, m.storm.cz + Math.cos(a) * r], 1500 + 55 * m.players.size); } }
+  if (m.bossT > 0 && !m.over) { m.bossT -= dt; if (m.bossT <= 0) { const a = Math.random() * 6.28, r = Math.min(m.storm.r * 0.3, 90); spawnBoss(m, dryAt(m, [m.storm.cx + Math.sin(a) * r, 0, m.storm.cz + Math.cos(a) * r], 10), 1500 + 55 * m.players.size); } }
   // it doesn't stay for the finish: the last circle is for people
   if (m.boss && m.mode === 'br' && (now() - m.boss.since > 150e3 || (m.storm.state !== 'wait' && m.storm.r < 45))) { m.boss = null; bcast(m, { t: 'boss', a: 'leave' }); }
   if (m.kicks.length) tickKicks(m);
@@ -1299,7 +1511,7 @@ function tickMatch(m, dt) {
   if (s.state === 'arena') s.t = 9999; else if ((s.state === 'wait' || s.state === 'hold') && s.t <= 0) {
     // the wall never moves faster than ~5 m/s (slower than a sprint), so big circles take longer to close
     s.state = 'shrink'; s.fromR = s.r; s.toR = Math.max(6, s.r * 0.55); s.dur = Math.min(150, Math.max(20, (s.fromR - s.toR) / 5)); s.t = s.dur; s.phase++;
-    if (s.phase > 1) { s.cx += (Math.random() - 0.5) * s.r * 0.3; s.cz += (Math.random() - 0.5) * s.r * 0.3; }
+    if (s.phase > 1) { s.cx += (Math.random() - 0.5) * s.r * 0.3; s.cz += (Math.random() - 0.5) * s.r * 0.3; towardsLand(m, s); }
   } else if (s.state === 'shrink') {
     s.r = s.fromR + (s.toR - s.fromR) * (1 - Math.max(0, s.t) / (s.dur || 20));
     if (s.t <= 0) { s.r = s.toR; if (s.r <= 6.5) { s.state = 'final'; s.t = 15; } else { s.state = 'hold'; s.t = Math.min(60, Math.max(15, s.r * 0.12)); } }
