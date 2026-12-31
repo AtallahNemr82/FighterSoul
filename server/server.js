@@ -3,7 +3,7 @@
 // and validates every shot so players can't simply send "I killed everyone".
 'use strict';
 
-const VERSION = '3.95'; // shown on /health, so you can see which version is really running
+const VERSION = '3.96'; // shown on /health, so you can see which version is really running
 
 //#core-begin  (everything up to #core-end also runs INSIDE the game, for playing without internet: tools/make-core.mjs copies it)
 // ------------------------------------------------------------------ small updates
@@ -98,7 +98,7 @@ const matches = new Map();
 // ------------------------------------------------------------------ helpers
 const now = () => Date.now();
 // what somebody has to hear even if their line was gone for a moment is numbered and kept for a while; the rest is forgotten
-const FLEETING = new Set(['shot', 'proj', 'horn', 'vc', 'bs', 'queue', 'zgrab', 'welcome']), HOLD = (cfg.hold || 0) * 1000;
+const FLEETING = new Set(['shot', 'proj', 'horn', 'vc', 'bs', 'sea', 'caim', 'queue', 'zgrab', 'welcome']), HOLD = (cfg.hold || 0) * 1000;
 const send = (c, msg) => { if (c && c.ws) put(c, JSON.stringify(msg), !FLEETING.has(msg.t)); };
 const put = (c, j, keep) => {
   if (keep && c.log && c.state === 'match') {
@@ -141,6 +141,7 @@ const MODES = {
   race: { total: 8, half: 122, r: 400, time: 480, party: 6, as: 'party', game: 'race' }, // Obstacle Race
   tag: { total: 8, time: 200, party: 6, as: 'party', game: 'tag' }, // Hot Potato: pass the bomb on before it goes off
   soccer: { teams: 2, total: 6, goal: 5, time: 180, party: 3, as: 'party', game: 'soccer' }, // Car Soccer, three against three
+  hunt: { total: 4, coop: true, half: 240, r: 400, time: 660, party: 4, as: 'party', game: 'hunt' }, // Sea Monster Hunt: four on one boat against three monsters
   season: { teams: 2, total: 12, goal: 30, time: 240, back: 2, party: 6, as: 'tdm', only: 'blaster' }, // snowballs, eggs, water balloons, pumpkins: whatever the time of year brings
 };
 /** Gun Game: every elimination gives you the next one. An elimination with the last one wins. */
@@ -353,7 +354,7 @@ const towardsLand = (m, s) => { if (!m.water) return; const [x, z] = m.water.dry
 const ARENAS = [[1000,"west",-250,-250],[1131,"west",-250,-250],[1262,"west",-250,-250],[3931,"city",-250,-250],[4062,"city",-250,-250],[6862,"desert",-150,-250],[6993,"desert",250,-250],[8816,"snow",-150,50],[8947,"snow",-250,-250],[10770,"meadow",250,-50],[12724,"autumn",-150,50],[13701,"jungle",50,150],[14678,"neon",250,-150],[14809,"neon",-150,-150],[16632,"volcano",-250,-250],[17609,"night",-250,-250],[17740,"night",-250,50],[19563,"dusk",-250,-50],[20540,"rain",-250,150],[21517,"island",-150,50],[21648,"island",50,-150],[21779,"island",-50,150],[24579,"river",50,150],[24710,"river",50,-150],[24972,"river",-150,-50]];
 const ARENA_SIZE = 400, ARENA_R = 72;
 
-const lines = { 1: null, 2: null, 3: null, 4: null, tdm: null, gun: null, oitc: null, surv: null, trust: null, heist: null, hide: null, crazy: null, blocks: null, lava: null, race: null, tag: null, soccer: null, season: null };
+const lines = { 1: null, 2: null, 3: null, 4: null, tdm: null, gun: null, oitc: null, surv: null, trust: null, heist: null, hide: null, crazy: null, blocks: null, lava: null, race: null, tag: null, soccer: null, season: null, hunt: null };
 for (const k of Object.keys(lines)) lines[k] = MODES[k] ? { key: k, mode: k, size: k === 'surv' ? 4 : 1, groups: [], at: null } : { key: k, mode: 'br', size: Number(k), groups: [], at: null };
 const heads = (L) => L.groups.reduce((n, g) => n + g.ids.length, 0);
 const TEAM_WAIT = cfg.TEAM_WAIT ?? 40; // seconds: after this, two groups play each other even if teams aren't full
@@ -426,7 +427,7 @@ function leaveParty(c) {
 }
 function onParty(c, msg) {
   if (!c.name || c.state === 'match') return;
-  const mode = ['surv', 'trust', 'heist', 'hide', 'crazy', 'blocks', 'lava', 'race', 'tag', 'soccer', 'season'].includes(msg.mode) ? msg.mode : 'br', size = mode === 'surv' ? 4 : mode === 'trust' ? 8 : mode !== 'br' ? MODES[mode].party : [2, 3, 4].includes(msg.size) ? msg.size : 2;
+  const mode = ['surv', 'trust', 'heist', 'hide', 'crazy', 'blocks', 'lava', 'race', 'tag', 'soccer', 'season', 'hunt'].includes(msg.mode) ? msg.mode : 'br', size = mode === 'surv' ? 4 : mode === 'trust' ? 8 : mode !== 'br' ? MODES[mode].party : [2, 3, 4].includes(msg.size) ? msg.size : 2;
   if (msg.a === 'leave') { leaveLines(c.id); if (c.state === 'queue') c.state = 'lobby'; leaveParty(c); return; }
   if (msg.a === 'create' || msg.a === 'join') {
     let code = String(msg.code || '').toUpperCase().replace(/[^A-Z]/g, '').slice(0, 4);
@@ -513,7 +514,8 @@ function startMatch(teams, size = 1, mode = 'br', room = null) {
     }
     if (BOTS_) for (const q of side) while (q.length < M.total / 2) q.push(bot());
     teams = side.filter((q) => q.length); size = Math.max(M.total / 2, 2);
-  } else if (M && !M.coop) { teams = teams.flat().map((q) => [q]); if (BOTS_) while (teams.length < M.total) teams.push([bot()]); size = 1; }
+  } else if (game === 'hunt') { const l = teams.flat(); if (BOTS_) while (l.length < M.total) l.push(bot()); teams = [l]; size = M.total; } // all on the same boat
+  else if (M && !M.coop) { teams = teams.flat().map((q) => [q]); if (BOTS_) while (teams.length < M.total) teams.push([bot()]); size = 1; }
   else if (!M && FILL_) {
     for (const t of teams) while (t.length < size) t.push(bot());
     while (teams.length * size < FILL_ || teams.length < 2) teams.push(Array.from({ length: size }, bot));
@@ -672,7 +674,7 @@ function killPlayer(m, victim, killer, why) {
   victim.turn = 0;
   victim.diedAt = now();
   victim.hp = 0;
-  victim.v = -1; victim.sv = -1; // out of the car they were in
+  victim.v = -1; victim.sv = -1; untie(m, victim); // out of the car they were in, off anybody's shoulders
   victim.deaths++; victim.run = 0; if (killer && killer !== victim) { if (killer.perk === 'comeback' && killer.alive && !m.surv) killer.hp = Math.min(killer.maxHp, killer.hp + 30); killer.run = (killer.run || 0) + 1; payBounty(m, victim, killer); }
   if (m.M) return killedInMode(m, victim, killer, why);
   if (m.size === 1) victim.place = aliveCount(m) + 1;
@@ -750,10 +752,10 @@ function finish(m, team) {
   m.over = true;
   const l = [...m.players.values()].filter((p) => !p.gone);
   const won = (p) => (m.pg && m.pg.share ? p.alive : m.hide ? p.team === team && !p.found : m.trust ? m.trust.roles.get(p.id) === team : p.team === team);
-  const worth = (p) => (won(p) ? 1e6 : 0) + (m.pg ? partyWorth(p) : 0) + (m.mode === 'gun' ? p.lv * 1e3 : m.mode === 'oitc' ? Math.max(0, p.lives) * 1e3 : 0) + (m.pg && m.pg.game !== 'soccer' ? 0 : p.kills * 10) - p.deaths * 0.01;
-  l.sort((a, b) => worth(b) - worth(a)).forEach((p, i) => { p.place = m.M.teams || m.trust || m.hide ? (won(p) ? 1 : 2) : m.mode === 'surv' || (m.pg && m.pg.share && won(p)) ? 1 : i + 1; });
+  const worth = (p) => (won(p) ? 1e6 : 0) + (m.pg ? partyWorth(p) : 0) + (m.mode === 'gun' ? p.lv * 1e3 : m.mode === 'oitc' ? Math.max(0, p.lives) * 1e3 : 0) + (m.pg && m.pg.game !== 'soccer' && !m.pg.hunt ? 0 : p.kills * 10) - p.deaths * 0.01;
+  l.sort((a, b) => worth(b) - worth(a)).forEach((p, i) => { p.place = m.M.teams || m.trust || m.hide || (m.pg && m.pg.hunt) ? (won(p) ? 1 : 2) : m.mode === 'surv' || (m.pg && m.pg.share && won(p)) ? 1 : i + 1; });
   const top = l[0] || null;
-  bcast(m, { t: 'end', mode: m.mode, game: m.pg ? m.pg.game : undefined, wave: m.mode === 'surv' ? m.wave : undefined, winner: team !== null && top ? top.id : null, team, score: m.M.teams ? m.score : undefined, rule: m.rule, done: m.trust ? m.trust.done : undefined, standings: l.map((p) => ({ id: p.id, role: m.trust ? m.trust.roles.get(p.id) : undefined, team: p.team, name: p.name, kills: p.kills, deaths: p.deaths, lv: p.lv, place: p.place, bot: p.bot || undefined })) });
+  bcast(m, { t: 'end', mode: m.mode, game: m.pg ? m.pg.game : undefined, beasts: m.pg && m.pg.hunt ? m.pg.done : undefined, wave: m.mode === 'surv' ? m.wave : undefined, winner: team !== null && top ? top.id : null, team, score: m.M.teams ? m.score : undefined, rule: m.rule, done: m.trust ? m.trust.done : undefined, standings: l.map((p) => ({ id: p.id, role: m.trust ? m.trust.roles.get(p.id) : undefined, team: p.team, name: p.name, kills: p.kills, deaths: p.deaths, lv: p.lv, place: p.place, bot: p.bot || undefined })) });
   for (const p of m.players.values()) if (!p.gone) rank(m, p);
   log(`[match ${m.id}] ${m.mode} ended`);
   closeMatch(m);
@@ -1210,7 +1212,7 @@ function riseIf(m, p, c) {
 // ---- party games. Whoever is out is out; the games work out the obstacles, the server what counts (the same numbers are in src/game/party.ts)
 const seasonOf = (d) => { const m = d.getUTCMonth(); return m === 11 || m < 2 ? 'winter' : m < 5 ? 'spring' : m < 9 ? 'summer' : 'haunted'; };
 const SEASON_LOOK = { winter: 'snow', spring: 'meadow', summer: 'island', haunted: 'night' };
-const PG_LOOK = { blocks: 'amn', lava: 'h', race: 'amn', tag: 'bmn', soccer: 'amn' }; // (one of these at random: a meadow, an autumn wood, a beach, an islet in a river)
+const PG_LOOK = { blocks: 'amn', lava: 'h', race: 'amn', tag: 'bmn', soccer: 'amn', hunt: 'm' }; // (one of these at random: a meadow, an autumn wood, a beach, an islet in a river)
 const lavaAt = (t) => (t < 4 ? -0.6 : t < 52 ? -0.6 + (t - 4) * 0.1125 : Math.min(9, 4.8 + (t - 52) * 0.006 + Math.max(0, t - 118) * 0.1));
 /** Colour Blocks: how long you get in round n, how long the other blocks are away, the break after it, and how high they are. */
 const BLOCKS = { high: 9, away: 2.6, rest: 1.3 };
@@ -1226,7 +1228,7 @@ function partySpot(game, i, team, n) {
 function startParty(m, game, ids) {
   const G = (m.pg = { game, prep: cfg.PREP ?? 6, t: 0, out: 0, idle: 0, it: null, fuse: 0, round: 0, safe: null, done: 0, endIn: 0, ball: null, stop: 0 }), k = [0, 0];
   ids.forEach((id, i) => { const p = m.players.get(id), s = partySpot(game, i, p.team, k[p.team]++ || 0); p.home = s; p.p = s.p; p.yaw = s.yaw; p.hist = [{ t: now(), p: s.p }]; p.cp = -1; p.sh = p.maxSh = 0; p.armor = 0; p.perk = null; p.hp = p.maxHp = 100; p.w = 'pickaxe'; p.warp = now() + 20000; if (!p.bot) p.allowed = new Set(['pickaxe']); });
-  if (game === 'soccer') G.ball = newBall();
+  if (game === 'soccer') G.ball = newBall(); if (game === 'hunt') startHunt(m, ids);
 }
 const newBall = () => ({ p: [0, 3, 0], v: [0, 0, 0], by: null });
 const partyWorth = (p) => (p.pgOut ? p.pgOut * 10 : p.pgDone ? 1e4 - p.pgDone * 10 : p.alive ? 9e3 : 0) + (p.cp > 0 ? p.cp : 0);
@@ -1237,11 +1239,12 @@ function outOfParty(m, victim, why) {
 }
 /** Only one still in it? */
 function partyLeft(m) {
-  const G = m.pg; if (m.over || G.game === 'soccer' || G.game === 'race') return;
+  const G = m.pg; if (m.over || G.game === 'soccer' || G.game === 'race' || G.hunt) return;
   const l = [...m.players.values()].filter((p) => p.alive && !p.gone); if (l.length < 2) { for (const p of l) p.kills = Math.round(G.t); finish(m, l[0] ? l[0].team : null); }
 }
 function giveBomb(m, id, by) { const G = m.pg; G.it = id; G.safe = by; G.itAt = now(); bcast(m, { t: 'pg', a: 'it', id, by, fuse: +G.fuse.toFixed(1), of: G.of }); }
 function tickParty(m, dt) {
+  if (m.pg.hunt) return tickHunt(m, dt);
   const G = m.pg, all = [...m.players.values()].filter((p) => !p.gone), alive = all.filter((p) => p.alive);
   if (G.prep > 0) { G.prep -= dt; if (G.prep <= 0) { G.prep = 0; bcast(m, { t: 'pg', a: 'go' }); } return; }
   G.t += dt;
@@ -1303,7 +1306,7 @@ function tickBall(m, dt, all) {
   bcast(m, { t: 'pg', a: 'ball', p: B.p.map((v) => +v.toFixed(2)), v: B.v.map((v) => +v.toFixed(2)) });
 }
 function onPartyGame(m, p, msg, t) {
-  const G = m.pg; if (!p.alive || G.prep > 0) return;
+  const G = m.pg; if (!p.alive) return; if (G.hunt) return onHunt(m, p, msg, t); if (G.prep > 0) return;
   if (msg.a === 'push') {
     const q = m.players.get(msg.id); if (G.game === 'soccer' || !q || q === p || !q.alive || t - (p.pushT || 0) < 550) return; const dx = q.p[0] - p.p[0], dz = q.p[2] - p.p[2], d = Math.hypot(dx, dz); if (d > 3.6 || Math.abs(q.p[1] - p.p[1]) > 2) return;
     p.pushT = t; bcast(m, { t: 'pg', a: 'push', by: p.id, id: q.id, d: [+(dx / (d || 1)).toFixed(3), +(dz / (d || 1)).toFixed(3)] });
@@ -1311,6 +1314,250 @@ function onPartyGame(m, p, msg, t) {
   else if (msg.a === 'cp' && G.game === 'race' && !p.pgDone && msg.n === p.cp + 1 && RACE[msg.n] && Math.hypot(p.p[0] - RACE[msg.n][0], p.p[2] - RACE[msg.n][1]) < 11 && Math.abs(p.p[1] - RACE[msg.n][2]) < 6 && t - (p.cpT || 0) > 900) {
     p.cp = msg.n; p.cpT = t; if (p.cp === RACE.length - 1) { p.pgDone = ++G.done; p.kills = Math.round(G.t); } bcast(m, { t: 'pg', a: 'cp', id: p.id, n: p.cp, done: p.pgDone, s: p.pgDone ? +G.t.toFixed(1) : undefined });
   }
+}
+
+// ---- Sea Monster Hunt: four people, one boat, at night. The server steers the boat (as the one at the wheel says) and the monster, counts
+// the water in the hold and says who hangs where; the game shows it and says who does what (the same numbers are in src/game/hunt.ts)
+const SEA = -1.4, HUNT = {
+  R: 185, seats: [[0, 1.8, -3.75], [1.02, 1.5, 3.7], [-1.02, 1.5, 3.7], [1.52, 1.2, 0.28]], // the wheel, two harpoons, the bucket: left, up, forward
+  rocks: [[0, 0, 11], [82, 44, 5], [-70, 76, 6], [-96, -40, 5], [52, -92, 6], [134, -34, 5], [-24, 142, 6], [-146, 26, 5], [6, -152, 5], [108, 118, 6], [-104, -122, 6]],
+  beasts: [{ hp: 520, speed: 15.5, arms: 2, moves: ['ram', 'wave', 'ram', 'arms'] }, { hp: 680, speed: 17, arms: 3, moves: ['arms', 'ram', 'ink', 'wave', 'ram'] }, { hp: 860, speed: 18.5, arms: 4, moves: ['ram', 'arms', 'ink', 'ram', 'wave', 'arms'] }],
+};
+const onBoat = (B, x, y, z) => { const s = Math.sin(B.yaw), c = Math.cos(B.yaw); return [B.x + x * c + z * s, SEA + y, B.z - x * s + z * c]; };
+/** How far it is from here to the planks of the boat. */
+const hullGap = (B, x, z) => { const s = Math.sin(B.yaw), c = Math.cos(B.yaw), dx = x - B.x, dz = z - B.z, l = dx * s + dz * c, q = Math.max(-4.6, Math.min(5.2, l)); return Math.hypot(dx * c - dz * s, l - q) - 1.9; };
+const turnTo = (a, b) => Math.atan2(Math.sin(b - a), Math.cos(b - a)), lim = (v, a, b) => Math.max(a, Math.min(b, v));
+function startHunt(m, ids) {
+  const H = (m.pg.hunt = { boat: { x: 26, z: -58, yaw: 0.9, v: 0, s: 0, px: 0, pz: 0, boost: 0, cool: 0, rock: 0 }, w: 0, leaks: 0, fix: 0, crew: [], b: null, n: 0, calm: cfg.CALM ?? 5, arms: [], wave: null, ink: null, end: 0, win: false, late: [], share: 0, armN: 0 });
+  // people first: one at a harpoon, the next at the wheel, and so on; bots do the rest
+  ids.forEach((id, i) => { const p = m.players.get(id), k = [1, 0, 2, 3][i % 4]; H.crew.push({ p, seat: k, own: k, k: 0, t: 0, from: null, to: null, T: 1, how: '', brace: 0, shot: 0, bail: 0, tap: 0, g: 0, s: 0, boost: false, want: -1, wantT: 0, swap: 0, think: 1 + Math.random(), brave: null }); p.pts = 0; });
+  for (const c of H.crew) crewTo(H, c);
+}
+const crewOf = (m, p) => m.pg.hunt.crew.find((c) => c.p === p), there = (c) => !c.p.gone, aboard = (c) => c.k === 0 && !c.p.gone, atSeat = (H, k) => H.crew.find((c) => there(c) && (c.k === 0 || c.k === 1 || (c.k === 4 && c.how === 'drop')) && c.seat === k);
+function setCrew(c, at, yaw) { c.p.p = at; c.p.hist = [{ t: now(), p: at }]; if (yaw !== undefined && c.p.bot) c.p.yaw = yaw; }
+function crewTo(H, c) { const q = HUNT.seats[c.seat]; setCrew(c, onBoat(H.boat, ...q)); }
+const huntSay = (m, a, more) => bcast(m, { t: 'pg', a, ...more });
+const points = (c, n) => { c.p.pts += n; c.p.kills = Math.round(c.p.pts); };
+/** Back on board: at your own place; a bot that took it over makes room. */
+function boardAgain(m, H, c) {
+  let k = c.own; const o = atSeat(H, k), free = [0, 1, 2, 3].filter((q) => !atSeat(H, q));
+  if (o && o !== c) { if (o.p.bot && !c.p.bot && free.length) { o.seat = o.own = free[0]; o.think = 0.8; } else k = free[0] ?? 3; }
+  c.k = 0; c.seat = c.own = k; c.t = 0; c.brace = 0; c.g = c.s = 0; crewTo(H, c);
+}
+function overboard(m, H, c, dx, dz, far) {
+  if (!aboard(c) && c.k !== 1) return; const at = c.p.p, l = Math.hypot(dx, dz) || 1; c.own = c.seat;
+  c.k = 2; c.t = 0; c.T = 1.15 + far * 0.02; c.from = [...at]; c.to = [at[0] + (dx / l) * far, SEA - 1.15, at[2] + (dz / l) * far]; for (const [x, z, r] of HUNT.rocks) { const d = Math.hypot(c.to[0] - x, c.to[2] - z); if (d < r + 2.5) { c.to[0] = x + ((c.to[0] - x) / (d || 1)) * (r + 2.6); c.to[2] = z + ((c.to[2] - z) / (d || 1)) * (r + 2.6); } }
+  c.g = c.s = 0; c.p.warp = now() + 4000; huntSay(m, 'over', { id: c.p.id });
+}
+function fetch(m, H, c, how, by) { c.k = 4; c.t = 0; c.how = how; c.from = [...c.p.p]; c.T = how === 'reel' ? 0.9 : how === 'drop' ? 0.7 : how === 'climb' ? 0.6 : 2.4; c.p.warp = now() + 3000; if (how !== 'drop') huntSay(m, 'saved', { id: c.p.id, how, by: by ? by.p.id : undefined }); if (by) points(by, 8); }
+function leak(m, H, n, w) { H.leaks = Math.min(5, H.leaks + n); H.w = Math.min(1, H.w + w); }
+/** Something hits the boat: whoever isn't holding on may go over the side. */
+function shaken(m, H, dx, dz, odds, most) {
+  let n = 0; for (const c of H.crew.filter(aboard).sort(() => Math.random() - 0.5)) if (n < most && c.brace < now() && Math.random() < odds) { n++; overboard(m, H, c, dx + (Math.random() - 0.5) * 0.7, dz + (Math.random() - 0.5) * 0.7, 9 + Math.random() * 7); }
+}
+function hurtBeast(m, H, c, n, weak) {
+  const D = H.b; if (!D || D.st === 'dead' || D.st === 'rise') return; D.hp -= n; D.hurt += n; points(c, weak ? 3 : 1.5); huntSay(m, 'hurt', { id: c.p.id, n, w: weak ? 1 : undefined });
+  if (D.hp <= 0) {
+    D.hp = 0; D.st = 'dead'; D.k = 0; for (const a of H.arms) dropArm(m, H, a); H.ink = null; huntSay(m, 'beat', { n: D.n, id: c.p.id }); m.pg.done = D.n + 1;
+  }
+}
+function dropArm(m, H, a, by) { if (a.st === 2) return; const c = a.c; if (c && c.k === 1) { fetch(m, H, c, 'drop'); huntSay(m, 'free', { id: c.p.id, by: by && by !== c ? by.p.id : undefined }); if (by && by !== c) points(by, 8); } a.st = 2; a.k = 0; }
+const go = (H, st) => { const D = H.b; D.st = st; D.k = 0; D.hurt = 0; D.hit = false; for (const c of H.crew) c.brave = null; };
+/** The bot at the wheel: gas, wheel, full steam. */
+function helm(H, c) {
+  const B = H.boat, D = H.b, sk = c.p.skill ?? 0.5, r = Math.hypot(B.x, B.z), out = Math.atan2(B.x, B.z); let g = 0.7, boost = false;
+  let want = out + Math.PI / 2 + (r > 105 ? 0.7 : r < 62 ? -0.7 : 0); // round and round, between the rocks in the middle and the edge
+  const lost = H.crew.filter((q) => there(q) && q.k === 3 && q.t > 0.4).sort((a, b) => hullGap(B, a.p.p[0], a.p.p[2]) - hullGap(B, b.p.p[0], b.p.p[2]))[0];
+  if (D && D.st === 'ram' && D.k > 0.5 + (1 - sk) * 0.9) { const a = Math.atan2(B.x - D.x, B.z - D.z), l = a + Math.PI / 2, q = a - Math.PI / 2; want = Math.abs(turnTo(B.yaw, l)) < Math.abs(turnTo(B.yaw, q)) ? l : q; g = 1; boost = D.k > 2.1 && Math.hypot(D.x - B.x, D.z - B.z) < 24 && Math.random() < sk * 0.15; }
+  else if (H.wave || (D && D.st === 'wave' && D.k > 0.4)) { const o = H.wave || D; want = Math.atan2(o.x - B.x, o.z - B.z) + (sk < 0.4 ? 0.5 : 0); g = 0.5; }
+  else if (lost) { const x = lost.p.p[0] - B.x, z = lost.p.p[2] - B.z, d = Math.hypot(x, z); want = Math.atan2(x, z); g = d < 9 ? 0.25 : 0.8; }
+  // not onto the rocks
+  let best = want, bs = 1e9; for (const o of [0, 0.35, -0.35, 0.8, -0.8, 1.4, -1.4]) { const a = want + o, x = B.x + Math.sin(a) * 20, z = B.z + Math.cos(a) * 20, x2 = B.x + Math.sin(a) * 9, z2 = B.z + Math.cos(a) * 9; let k = Math.abs(o) + Math.abs(turnTo(B.yaw, a)) * 0.08; for (const [rx, rz, rr] of HUNT.rocks) k += Math.max(0, rr + 9 - Math.min(Math.hypot(x - rx, z - rz), Math.hypot(x2 - rx, z2 - rz))) * 3; if (Math.hypot(x, z) > HUNT.R - 8) k += 2; if (k < bs) { bs = k; best = a; } }
+  return [g, lim(-turnTo(B.yaw, best) * 1.6, -1, 1), boost];
+}
+/** What a bot does at the harpoon and with the bucket, and whether it holds on in time. */
+function botWork(m, H, c, dt) {
+  const D = H.b, B = H.boat, sk = c.p.skill ?? 0.5, t = now();
+  const risk = D && ((D.st === 'ram' && D.k > 2.1 && Math.hypot(D.x - B.x, D.z - B.z) < 13) || (H.wave && H.wave.left < 0.6)) || H.arms.some((a) => a.st === 0 && a.c === c && a.k > 2.9);
+  if (risk) { if (c.brave === null) c.brave = Math.random() < 0.3 + sk * 0.45; if (c.brave && c.brace < t) { c.brace = t + 1600; huntSay(m, 'brace', { id: c.p.id }); } } else c.brave = null;
+  if ((c.think -= dt) > 0 || c.brace > t) return;
+  if (c.seat === 3) { c.think = 0.62 + Math.random() * 0.4 - sk * 0.15; if (H.w > 0.015 || H.leaks) bail(m, H, c); return; }
+  if (c.seat !== 1 && c.seat !== 2) return; c.think = 1.35 + Math.random() * 0.9 + (1 - sk) * 0.6;
+  const me = c.p.p, lost = H.crew.find((q) => there(q) && q.k === 3 && q.t > 4 && Math.hypot(q.p.p[0] - me[0], q.p.p[2] - me[2]) < 40); if (lost && Math.random() < 0.35 + sk * 0.4) return shoot(m, H, c, lost.p.p, 's', H.crew.indexOf(lost));
+  const arm = H.arms.filter((a) => a.st < 2 && !(a.c === c && a.st === 1)).sort((a, b) => b.st - a.st)[0];
+  if (arm) { const at = onBoat(B, arm.side * 3.6, 4.5, arm.l), ok = Math.random() < 0.45 + sk * 0.35; return shoot(m, H, c, ok ? at : [at[0] + 3, at[1] + 2, at[2] - 2], ok ? 'a' : '', H.arms.indexOf(arm)); }
+  if (!D || D.st === 'dead' || D.st === 'rise' || D.y < -3) return; const d = Math.hypot(D.x - me[0], D.z - me[2]); if (d > 80) return;
+  const ok = Math.random() < 0.5 + sk * 0.35 - d * 0.004, weak = ok && Math.random() < 0.12 + sk * 0.25; shoot(m, H, c, [D.x + (ok ? 0 : 5), SEA + 2.5 + D.y, D.z + (ok ? 0 : 3)], ok ? (weak ? 'w' : 'b') : '', 0);
+}
+/** A harpoon leaves the gun; what it hits, it hits when it gets there. */
+function shoot(m, H, c, at, k, i) {
+  const t = now(), a = k === 'a' ? H.arms[i] : null, D = H.b, d = Math.hypot(at[0] - c.p.p[0], at[1] - c.p.p[1], at[2] - c.p.p[2]); c.shot = t; huntSay(m, 'fire', { id: c.p.id, p: at.map((v) => +v.toFixed(1)), k: k || undefined, i: k === 'a' || k === 's' ? i : undefined });
+  if (!k) return; H.late.push({ at: t + Math.min(1300, d * 12), f() {
+    if (k === 's') { const q = H.crew[i]; if (q && there(q) && q.k === 3) fetch(m, H, q, 'reel', c); }
+    else if (k === 'a') { if (a && a.st < 2) { a.hp--; points(c, 1.5); huntSay(m, 'hurt', { id: c.p.id, n: 1, arm: 1 }); if (a.hp <= 0) { dropArm(m, H, a, c); if (D && D === H.b) { points(c, 2); hurtBeast(m, H, c, 14, false); } } } }
+    else if (D === H.b) hurtBeast(m, H, c, k === 'w' ? 24 : 13, k === 'w');
+  } });
+}
+function bail(m, H, c) {
+  c.bail = now(); if (H.w > 0.015) { H.w = Math.max(0, H.w - 0.036); points(c, 0.5); } else if (H.leaks) { H.fix += 0.3; if (H.fix >= 1) { H.fix = 0; H.leaks--; points(c, 5); huntSay(m, 'fixed', { id: c.p.id }); } } else return;
+  huntSay(m, 'bail', { id: c.p.id });
+}
+/** Bots go where they are needed most: nobody at the wheel is worse than one harpoon less. */
+function shareWork(H) {
+  const need = (k) => (k === 0 ? 3 : k === 3 ? (H.w > 0.3 ? 2.9 : H.leaks || H.w > 0.1 ? 2.2 : 0.6) : 1.6);
+  const free = [0, 1, 2, 3].filter((k) => !atSeat(H, k)).sort((a, b) => need(b) - need(a))[0]; if (free === undefined) return;
+  const l = H.crew.filter((c) => c.p.bot && aboard(c)).sort((a, b) => need(a.seat) - need(b.seat))[0]; if (l && need(free) > need(l.seat) + 0.5) { l.seat = l.own = free; l.think = 0.7; }
+}
+function tickHunt(m, dt) {
+  const G = m.pg, H = G.hunt, B = H.boat, t = now(), sin = Math.sin, cos = Math.cos;
+  if (G.prep > 0) { G.prep -= dt; if (G.prep <= 0) { G.prep = 0; bcast(m, { t: 'pg', a: 'go' }); } } else G.t += dt;
+  // ---- the boat
+  const wheel = H.crew.find((c) => aboard(c) && c.seat === 0); let g = 0, s = 0, boost = false;
+  if (wheel && G.prep <= 0 && !H.end) { if (wheel.p.bot) [g, s, boost] = helm(H, wheel); else if (t - (wheel.heard || 0) < 1500) { g = wheel.g; s = wheel.s; boost = wheel.boost; } }
+  B.boost = Math.max(0, B.boost - dt); B.cool = Math.max(0, B.cool - dt); if (boost && !B.boost && !B.cool && G.prep <= 0) { B.boost = 1.9; B.cool = 9; huntSay(m, 'steam', {}); }
+  const held = H.arms.some((a) => a.st < 2), top = (B.boost ? 19 : 12.5) * (1 - 0.4 * H.w) * (held ? 0.4 : 1), want = B.boost ? top : g * (g < 0 ? 5 : top);
+  B.v += lim(want - B.v, -(want < B.v - 0.5 && g < 0 ? 9 : 5) * dt, (B.boost ? 13 : 4.6) * dt); B.s += (s - B.s) * Math.min(1, dt * 5);
+  B.yaw -= B.s * (0.14 + 0.66 * Math.min(1, Math.abs(B.v) / 8)) * (B.v < -0.5 ? -1 : 1) * dt; B.x += (sin(B.yaw) * B.v + B.px) * dt; B.z += (cos(B.yaw) * B.v + B.pz) * dt; { const k = Math.max(0, 1 - dt * 1.6); B.px *= k; B.pz *= k; }
+  { const r = Math.hypot(B.x, B.z); if (r > HUNT.R) { B.x *= HUNT.R / r; B.z *= HUNT.R / r; const a = Math.atan2(-B.x, -B.z); B.yaw += lim(turnTo(B.yaw, a), -0.9, 0.9) * dt; B.v = Math.min(B.v, 8); } }
+  for (const [x, z, r] of HUNT.rocks) for (const o of [5.2, 0, -4.4]) {
+    const px = B.x + sin(B.yaw) * o, pz = B.z + cos(B.yaw) * o, dx = px - x, dz = pz - z, d = Math.hypot(dx, dz) || 1, gap = d - r - 1.9; if (gap >= 0) continue;
+    B.x -= (dx / d) * gap; B.z -= (dz / d) * gap; const hard = Math.abs(B.v) > 5; B.v *= hard ? -0.25 : 0.8;
+    if (hard && t - B.rock > 1500) { B.rock = t; leak(m, H, 1, 0.05); huntSay(m, 'rock', { d: [+(dx / d).toFixed(2), +(dz / d).toFixed(2)] }); shaken(m, H, dx, dz, 0.35, 1); }
+  }
+  // ---- the crew
+  for (let i = H.late.length - 1; i >= 0; i--) if (H.late[i].at <= t) { const q = H.late[i]; H.late.splice(i, 1); if (!H.end) q.f(); }
+  if ((H.share -= dt) <= 0) { H.share = 1.2; shareWork(H); }
+  for (const c of H.crew) {
+    if (!there(c)) continue; c.t += dt; const p = c.p;
+    if (c.k === 0) { crewTo(H, c); if (p.bot) { p.yaw = c.seat === 0 ? B.yaw : c.seat === 3 ? B.yaw - Math.PI / 2 : H.b ? Math.atan2(H.b.x - p.p[0], H.b.z - p.p[2]) : B.yaw + (c.seat === 1 ? 0.5 : -0.5); if (!H.end && G.prep <= 0) botWork(m, H, c, dt); } }
+    else if (c.k === 1) { const a = H.arms.find((q) => q.c === c); if (!a) { fetch(m, H, c, 'drop'); continue; } setCrew(c, onBoat(B, a.side * 3.2, 6.2, a.l)); if (p.bot && (c.think -= dt) <= 0) { c.think = 0.16 + Math.random() * 0.14; a.tap++; } if (a.tap >= 18) dropArm(m, H, a, c); }
+    else if (c.k === 2) { const k = Math.min(1, c.t / c.T); setCrew(c, [c.from[0] + (c.to[0] - c.from[0]) * k, c.from[1] + (c.to[1] - c.from[1]) * k + sin(k * Math.PI) * 4.2, c.from[2] + (c.to[2] - c.from[2]) * k]); if (k >= 1) { c.k = 3; c.t = 0; p.warp = t + 1200; } }
+    else if (c.k === 3) {
+      if (p.bot) { const x = B.x - p.p[0], z = B.z - p.p[2], d = Math.hypot(x, z) || 1; setCrew(c, [p.p[0] + (x / d) * 3.1 * dt, SEA - 1.15, p.p[2] + (z / d) * 3.1 * dt], Math.atan2(x, z)); }
+      if (hullGap(B, p.p[0], p.p[2]) < (p.bot ? 0.9 : 1.4) && c.t > 0.5) fetch(m, H, c, 'climb'); else if (c.t > 14) fetch(m, H, c, 'dolphin');
+    } else if (c.k === 4) { const k = Math.min(1, c.t / c.T), o = atSeat(H, c.own), to = onBoat(B, ...HUNT.seats[o && o !== c ? 3 : c.own]); setCrew(c, [c.from[0] + (to[0] - c.from[0]) * k, c.from[1] + (to[1] - c.from[1]) * k + (c.how === 'dolphin' ? Math.abs(sin(k * 9.4)) * 1.4 : sin(k * Math.PI) * (c.how === 'reel' ? 2.6 : 0.8)), c.from[2] + (to[2] - c.from[2]) * k]); if (k >= 1) boardAgain(m, H, c); }
+  }
+  // ---- the water in the hold
+  if (G.prep <= 0 && !H.end) H.w = Math.min(1, H.w + H.leaks * 0.0125 * dt);
+  // ---- the monster
+  if (!H.end && G.prep <= 0) beastMoves(m, H, dt);
+  if (H.w >= 1 && !H.end) { H.end = 0.01; H.win = false; huntSay(m, 'sunk', {}); }
+  if (H.end) { H.end += dt; if (H.end > 5.5) { for (const c of H.crew) c.p.kills = Math.round(c.p.pts); return finish(m, H.win ? 0 : null); } }
+  tellHunt(m, H);
+}
+function beastMoves(m, H, dt) {
+  const B = H.boat, G = m.pg; let D = H.b;
+  if (!D) {
+    if ((H.calm -= dt) > 0) return; const k = HUNT.beasts[H.n], a = B.yaw + (Math.random() < 0.5 ? 0.7 : -0.7); let x = B.x + Math.sin(a) * 34, z = B.z + Math.cos(a) * 34;
+    const hp = Math.round(k.hp * (0.86 + 0.14 * humans(m).length)); D = H.b = { n: H.n, hp, max: hp, x, z, y: -9, yaw: a + Math.PI, v: 4, st: 'rise', k: 0, hurt: 0, hit: false, turn: Math.random() < 0.5 ? 1 : -1, i: 0, up: 0 }; huntSay(m, 'rise', { n: H.n }); H.arms = []; return;
+  }
+  const K = HUNT.beasts[D.n], dx = B.x - D.x, dz = B.z - D.z, dist = Math.hypot(dx, dz) || 1, to = Math.atan2(dx, dz); D.k += dt;
+  const swim = (a, v, turn) => { D.yaw += lim(turnTo(D.yaw, a), -turn * dt, turn * dt); D.v += lim(v - D.v, -14 * dt, 14 * dt); D.x += Math.sin(D.yaw) * D.v * dt; D.z += Math.cos(D.yaw) * D.v * dt; }, rise = (y, v = 4) => { D.y += lim(y - D.y, -v * dt, v * dt); };
+  /** round the boat, at about this distance */
+  const circle = (r, v) => { const a = to + Math.PI, q = a + D.turn * 0.5, x = B.x + Math.sin(q) * r + Math.sin(B.yaw) * B.v * 0.6, z = B.z + Math.cos(q) * r + Math.cos(B.yaw) * B.v * 0.6, l = Math.hypot(x - D.x, z - D.z); swim(Math.atan2(x - D.x, z - D.z), Math.min(24, v + Math.max(0, l - 12) * 0.7 + Math.max(0, B.v) * 0.5), 2.4); };
+  const next = () => { D.i++; go(H, 'lurk'); };
+  if (D.st === 'rise') { rise(0.6, 6); swim(to, D.k < 1.5 ? 4 : 1.5, 1.5); if (D.k > 3.4) go(H, 'up'); }
+  else if (D.st === 'up') { rise(0); circle(20, 6); if (D.k > (D.up++ ? 7.5 : 8)) go(H, 'lurk'); }
+  else if (D.st === 'lurk') { rise(-4.3); circle(32, 9); if (D.k > 2.6 && dist > 22 && dist < 48) { const mv = K.moves[D.i++ % K.moves.length]; go(H, mv); if (mv === 'arms') { huntSay(m, 'arms', {}); const l = H.crew.filter(aboard).sort(() => Math.random() - 0.5); for (let i = 0; i < K.arms; i++) H.arms.push({ side: i % 2 ? 1 : -1, l: [2.4, -1.6, -3.4, 4.6][i], hp: 3, st: 0, k: -i * 0.8, c: l[i] || null, tap: 0, n: ++H.armN }); } else huntSay(m, mv === 'ram' ? 'ramming' : mv, {}); } }
+  else if (D.st === 'ram') {
+    if (D.k < 2.1) { rise(-2.3); swim(to, 2.5, 2.6); }
+    else {
+      const T = Math.min(1.2, dist / K.speed) * 0.5, a = Math.atan2(B.x + Math.sin(B.yaw) * B.v * T - D.x, B.z + Math.cos(B.yaw) * B.v * T - D.z); swim(D.hit || D.past ? D.yaw : a, K.speed, 0.42); rise(-2.1);
+      const fx = Math.sin(D.yaw), fz = Math.cos(D.yaw), gap = Math.min(hullGap(B, D.x + fx * 2.2, D.z + fz * 2.2), hullGap(B, D.x, D.z));
+      if (!D.hit && !D.past && gap < 0.9) {
+        D.hit = true; B.px += fx * 6.5; B.pz += fz * 6.5; B.v *= 0.5; leak(m, H, 1, 0.07); huntSay(m, 'ram', { d: [+fx.toFixed(2), +fz.toFixed(2)] }); shaken(m, H, fx, fz, 0.5, D.n ? 2 : 1); D.v = 5; D.k = 6;
+      } else if (!D.hit && !D.past && D.k > 2.6 && dx * fx + dz * fz < -4) { D.past = true; const c = H.crew.find((q) => aboard(q) && q.seat === 0); if (c) points(c, 8); huntSay(m, 'dodge', { id: c ? c.p.id : undefined }); }
+      if (D.hurt >= 74 && !D.hit) { huntSay(m, 'scared', {}); D.past = false; go(H, 'up'); }
+      else if (D.k > 7.2) { D.past = false; go(H, 'up'); }
+    }
+  } else if (D.st === 'wave') {
+    rise(-1.2); if (D.k < 1.9) { swim(to + Math.PI, dist < 24 ? 5 : 1.5, 2); } else swim(D.yaw, 3, 1);
+    if (D.k >= 1.9 && !D.hit) { D.hit = true; H.wave = { x: D.x, z: D.z, left: Math.min(2.6, dist / 15), T: Math.min(2.6, dist / 15) }; huntSay(m, 'slam', { x: +D.x.toFixed(1), z: +D.z.toFixed(1), T: +H.wave.T.toFixed(2) }); }
+    if (D.k > 5) go(H, 'up');
+  } else if (D.st === 'ink') {
+    rise(0.4); swim(to, 2, 2.2); if (D.k > 1.3 && !D.hit) { D.hit = true; const T = 1; H.ink = { x: B.x + Math.sin(B.yaw) * B.v * T * 0.45, z: B.z + Math.cos(B.yaw) * B.v * T * 0.45, left: T }; huntSay(m, 'spit', { x: +H.ink.x.toFixed(1), z: +H.ink.z.toFixed(1), T }); }
+    if (D.k > 3.2) go(H, 'up');
+  } else if (D.st === 'arms') { rise(-8); const l = Math.max(0, dist - 3); swim(to, Math.min(16, l * 1.5), 3); if (D.k > 4 && !H.arms.length) go(H, 'up'); }
+  else if (D.st === 'dead') {
+    rise(D.k < 2.2 ? 1.6 : -10, D.k < 2.2 ? 3 : 2.6); swim(D.yaw, 1, 0.5); if (D.k > 6) { H.b = null; H.n++; H.calm = 7; H.leaks = Math.max(0, H.leaks - 1); if (H.n >= HUNT.beasts.length) { H.end = 0.01; H.win = true; huntSay(m, 'won', {}); } return; }
+  }
+  // the wave gets here: with the bow into it, it only splashes
+  if (H.wave && (H.wave.left -= dt) <= 0) { const q = H.wave, a = Math.atan2(q.x - B.x, q.z - B.z), good = Math.abs(turnTo(B.yaw, a)) < 0.75, c = H.crew.find((x) => aboard(x) && x.seat === 0); H.wave = null; H.w = Math.min(1, H.w + (good ? 0.04 : 0.17)); B.px -= Math.sin(a) * (good ? 1.5 : 4.5); B.pz -= Math.cos(a) * (good ? 1.5 : 4.5); huntSay(m, 'wet', { good: good ? 1 : undefined, d: [+(-Math.sin(a)).toFixed(2), +(-Math.cos(a)).toFixed(2)] }); if (good) { if (c) points(c, 6); } else shaken(m, H, -Math.sin(a), -Math.cos(a), 0.45, 1); }
+  if (H.ink && (H.ink.left -= dt) <= 0) { const q = H.ink, hit = Math.hypot(q.x - B.x, q.z - B.z) < 6.5; H.ink = null; huntSay(m, 'inked', { l: hit ? H.crew.filter((c) => aboard(c)).map((c) => c.p.id) : [] }); if (hit) for (const c of H.crew) if (c.p.bot) c.think += 2; }
+  // the arms: up beside the boat, a look round, a grab
+  for (const a of H.arms) {
+    a.k += dt;
+    if (a.st === 0 && a.k > 3.5) {
+      if (!a.c || !aboard(a.c) || H.arms.some((q) => q !== a && q.st === 1 && q.c === a.c)) a.c = H.crew.filter((c) => aboard(c) && !H.arms.some((q) => q !== a && q.st < 2 && q.c === c))[0] || null;
+      if (!a.c) { a.st = 2; a.k = 0; } else if (a.c.brace > now()) { huntSay(m, 'missed', { id: a.c.p.id }); points(a.c, 3); H.w = Math.min(1, H.w + 0.03); a.st = 2; a.k = 0; }
+      else { a.st = 1; a.k = 0; a.tap = 0; a.c.own = a.c.seat; a.c.k = 1; a.c.t = 0; a.c.g = a.c.s = 0; a.c.think = 1.4; huntSay(m, 'grab', { id: a.c.p.id }); }
+    } else if (a.st === 1 && a.k > 6.5) { const c = a.c; a.st = 2; a.k = 0; const q = onBoat(B, a.side * 10, 0, a.l); if (c && c.k === 1) overboard(m, H, c, q[0] - B.x, q[2] - B.z, 17); }
+    else if (a.st === 1 && (!a.c || !there(a.c))) { a.st = 2; a.k = 0; }
+  }
+  H.arms = H.arms.filter((a) => !(a.st === 2 && a.k > 1.1));
+}
+const HUNT_ST = ['rise', 'up', 'lurk', 'ram', 'wave', 'ink', 'arms', 'dead'];
+/** Where everything is, 15 times a second: whoever misses one hears it all again a moment later. */
+function tellHunt(m, H) {
+  const B = H.boat, D = H.b, r1 = (v) => +v.toFixed(1), r2 = (v) => +v.toFixed(2), r3 = (v) => +v.toFixed(3), ix = (c) => c.p.ix;
+  bcast(m, { t: 'sea', k: r2(now() / 1000 - m.started / 1000), b: [r2(B.x), r2(B.z), r3(B.yaw), r1(B.v), r2(B.s), r1(B.boost), r1(B.cool)], w: r3(H.w), l: H.leaks, f: r2(H.fix), n: H.n, c: H.b ? 0 : r1(H.calm), m: D ? [r2(D.x), r2(D.y), r2(D.z), r3(D.yaw), HUNT_ST.indexOf(D.st), r2(D.k), Math.round(D.hp), D.max, D.n] : null, a: H.arms.map((a) => [a.side, a.l, a.st, r2(a.k), a.hp, a.c ? ix(a.c) : -1, a.tap, a.n]), s: H.crew.map((c) => (there(c) ? [ix(c), c.k, c.seat, r2(c.t), ...(c.k > 1 ? c.p.p.map(r2) : []), ...(c.k === 4 ? [c.how] : [])] : [ix(c), 5, -1])), e: H.end ? (H.win ? 1 : 2) : 0 });
+}
+function onHunt(m, p, msg, t) {
+  const G = m.pg, H = G.hunt, c = crewOf(m, p); if (!c || p.bot || !there(c) || H.end) return;
+  if (msg.a === 'helm') { if (![msg.g, msg.s].every(isNum)) return; c.g = lim(msg.g, -1, 1); c.s = lim(msg.s, -1, 1); c.boost = !!msg.b; c.heard = t; return; }
+  if (msg.a === 'seat') {
+    const k = msg.k; if (![0, 1, 2, 3].includes(k) || !aboard(c) || c.seat === k || t - c.swap < 350) return; c.swap = t; const o = atSeat(H, k); if (o && (o.k !== 0)) return;
+    const move = (q, s) => { q.seat = q.own = s; q.want = -1; q.g = q.s = 0; q.think = 0.6; crewTo(H, q); };
+    if (!o) move(c, k); else if (o.p.bot || (o.want === c.seat && t - o.wantT < 9000)) { const was = c.seat; move(o, was); move(c, k); huntSay(m, 'swap', { id: p.id, with: o.p.id }); } else { c.want = k; c.wantT = t; huntSay(m, 'want', { id: p.id, with: o.p.id }); }
+    return;
+  }
+  if (G.prep > 0) return;
+  if (msg.a === 'brace') { if (!aboard(c) || t - (c.braceT || 0) < 2700) return; c.braceT = t; c.brace = t + 1600; huntSay(m, 'brace', { id: p.id }); }
+  else if (msg.a === 'wriggle') { const a = H.arms.find((q) => q.st === 1 && q.c === c); if (!a || c.k !== 1 || t - (c.tapT || 0) < 70) return; c.tapT = t; if (++a.tap >= 14) dropArm(m, H, a, c); }
+  else if (msg.a === 'climb') { if (c.k === 3 && c.t > 0.3 && hullGap(H.boat, p.p[0], p.p[2]) < 5) fetch(m, H, c, 'climb'); }
+  else if (msg.a === 'bail') { if (!aboard(c) || c.seat !== 3 || c.brace > t || t - c.bail < 380) return; bail(m, H, c); }
+  else if (msg.a === 'fire') {
+    if (!aboard(c) || (c.seat !== 1 && c.seat !== 2) || c.brace > t || t - c.shot < 950 || !isVec(msg.p)) return; let k = ['w', 'b', 'a', 's'].includes(msg.k) ? msg.k : ''; const i = msg.i, D = H.b, far = (q, l) => !q || Math.hypot(q[0] - msg.p[0], q[2] - msg.p[2]) > l;
+    if (Math.hypot(msg.p[0] - p.p[0], msg.p[2] - p.p[2]) > 130) return;
+    // does it make sense? (what you see is a moment old, so there is some room)
+    if ((k === 'w' || k === 'b') && (!D || D.st === 'dead' || D.y < -5.5 || far([D.x, 0, D.z], k === 'w' ? 14 : 34))) k = ''; if (k === 'a' && (!H.arms[i] || H.arms[i].st > 1 || far(onBoat(H.boat, H.arms[i].side * 3, 0, H.arms[i].l), 14))) k = ''; if (k === 's' && (!H.crew[i] || H.crew[i] === c || H.crew[i].k !== 3 || far(H.crew[i].p.p, 10))) k = '';
+    shoot(m, H, c, msg.p, k, i);
+  }
+}
+
+// ---- carrying friends (and throwing them), and the cannons. Who carries whom is decided here; how it looks is in src/game/carry.ts
+const canCarry = (m) => !m.pg && !m.hide && !m.trust;
+const onFeet = (p) => p.alive && !p.turn && !p.gone && p.v < 0 && p.sv < 0 && !p.jugg;
+/** Whoever sits on your shoulders is where you are. */
+function carryAlong(m, p, t) { const q = m.players.get(p.has); if (!q || q.by !== p.id) { p.has = null; return; } q.p = [p.p[0], p.p[1] + 0.7, p.p[2]]; q.hist.push({ t, p: q.p }); while (q.hist.length > 1 && t - q.hist[0].t > 1000) q.hist.shift(); }
+/** Somebody is put down, thrown, or jumps off. */
+function letDown(m, p, a, v) {
+  const q = p.has && m.players.get(p.has); p.has = null; if (!q || q.by !== p.id) return; q.by = null; q.offT = now(); q.warp = now() + 2500; q.fast = a === 'throw' ? now() + 5000 : 0; q.hist.push({ t: now(), p: q.p }); bcast(m, { t: 'lift', a, by: p.id, id: q.id, v });
+}
+/** This one is out of the game, in a car, or gone: nobody holds them any more, and they hold nobody. */
+function untie(m, p) { if (p.has) letDown(m, p, 'drop'); if (p.by) { const q = m.players.get(p.by); if (q && q.has === p.id) letDown(m, q, 'drop'); p.by = null; } if (p.can !== undefined) leaveCannon(m, p); }
+function leaveCannon(m, p) { const c = m.guns && m.guns.get(p.can); if (c && c.id === p.id) { m.guns.delete(p.can); bcast(m, { t: 'cannon', a: 'out', i: p.can, id: p.id }); } p.can = undefined; }
+function onLift(m, p, msg, t) {
+  if (!canCarry(m) || !p.alive || p.gone) return;
+  if (msg.a === 'take') {
+    const q = m.players.get(msg.id); if (!q || q === p || !friends(m, p, q) || !onFeet(p) || !onFeet(q) || p.has || p.by || q.has || q.by || p.can !== undefined || q.can !== undefined || t - (p.liftT || 0) < 500 || t - (q.offT || 0) < (q.bot ? 700 : 2500) || Math.hypot(q.p[0] - p.p[0], q.p[2] - p.p[2]) > 4 || Math.abs(q.p[1] - p.p[1]) > 2.5) return;
+    if (m.heist && m.heist.gold && m.heist.gold.by === p.id) return; // (both hands are full)
+    if (!q.bot && !(clients.get(q.id) || {}).lift) { p.liftT = t; send(clients.get(p.id), { t: 'lift', a: 'no', by: p.id, id: q.id }); return; } // (would rather not, or can't)
+    p.liftT = t; p.has = q.id; q.by = p.id; q.p = [p.p[0], p.p[1] + 0.7, p.p[2]]; bcast(m, { t: 'lift', a: 'take', by: p.id, id: q.id });
+  } else if (msg.a === 'drop' && p.has) letDown(m, p, 'drop');
+  else if (msg.a === 'throw' && p.has && isVec(msg.v)) { const l = Math.hypot(...msg.v), k = l > 24 ? 24 / l : 1; letDown(m, p, 'throw', msg.v.map((v) => +(v * k).toFixed(2))); }
+  else if (msg.a === 'off' && p.by) { const q = m.players.get(p.by); if (q && q.has === p.id) letDown(m, q, 'off'); else p.by = null; if (msg.no && q) send(clients.get(q.id), { t: 'lift', a: 'no', by: q.id, id: p.id }); }
+}
+function onCannon(m, p, msg, t) {
+  if (!canCarry(m) || !p.alive || p.gone || !Number.isInteger(msg.i) || msg.i < 0 || msg.i > 9999) return; const G = m.guns || (m.guns = new Map()), c = G.get(msg.i);
+  if (msg.a === 'in') {
+    const q = p.has ? m.players.get(p.has) : p; if (c || !q || !q.alive || (q === p && (!onFeet(p) || p.by)) || q.can !== undefined || t - (p.canT || 0) < 400 || ![msg.y, msg.p].every(isNum)) return; if (q !== p) { p.has = null; q.by = null; }
+    p.canT = t; q.can = msg.i; q.warp = t + 4000; G.set(msg.i, { id: q.id, by: p.id, y: msg.y, p: Math.max(0.3, Math.min(1.35, msg.p)) }); bcast(m, { t: 'cannon', a: 'in', i: msg.i, id: q.id, by: p.id, y: msg.y, p: msg.p }); return;
+  }
+  if (!c) return; const mine = c.id === p.id, near = c.by === p.id || (() => { const q = m.players.get(c.id); return !!q && friends(m, p, q) && Math.hypot(q.p[0] - p.p[0], q.p[2] - p.p[2]) < 8; })();
+  if (msg.a === 'aim' && (mine || (near && (m.players.get(c.id) || {}).bot))) { if (![msg.y, msg.p].every(isNum) || t - (c.at || 0) < 60) return; c.at = t; c.y = msg.y; c.p = Math.max(0.3, Math.min(1.35, msg.p)); bcast(m, { t: 'caim', i: msg.i, y: +c.y.toFixed(3), p: +c.p.toFixed(3) }, p.id); }
+  else if (msg.a === 'fire' && (mine || near)) { if (mine && [msg.y, msg.p].every(isNum)) { c.y = msg.y; c.p = Math.max(0.3, Math.min(1.35, msg.p)); } const q = m.players.get(c.id); G.delete(msg.i); if (!q || !q.alive) return; q.can = undefined; q.fast = t + 8000; q.warp = t + 2500; q.offT = t; bcast(m, { t: 'cannon', a: 'fire', i: msg.i, id: q.id, by: p.id, y: +c.y.toFixed(3), p: +c.p.toFixed(3) }); }
+  else if (msg.a === 'out' && mine) leaveCannon(m, p);
 }
 
 // ---- private rooms: a code, and your own rules
@@ -1362,7 +1609,7 @@ function onRoom(c, msg) {
   const ids = R.ids.filter((id) => clients.has(id) && clients.get(id).state === 'lobby'), S = R.set, M = MODES[S.mode];
   if (S.mode === 'surv' && ids.length > 4) return send(c, { t: 'roomerr', why: 'four' });
   if ((['trust', 'heist'].includes(S.mode) || (M && M.game)) && ids.length > M.total) return send(c, { t: 'roomerr', why: 'many', n: M.total });
-  if (!S.bots && S.mode !== 'surv' && ids.length < (S.mode === 'trust' ? 4 : 2)) return send(c, { t: 'roomerr', why: 'few' });
+  if (!S.bots && S.mode !== 'surv' && S.mode !== 'hunt' && ids.length < (S.mode === 'trust' ? 4 : 2)) return send(c, { t: 'roomerr', why: 'few' });
   if (!S.bots && S.mode === 'br' && S.size > 1 && ids.length <= S.size) return send(c, { t: 'roomerr', why: 'teams' });
   if (!ids.length) return;
   const one = ids.sort(() => Math.random() - 0.5).map((id) => [id]);
@@ -1500,6 +1747,7 @@ function tickMatch(m, dt) {
       if (m.heist && m.heist.round === 1) return swapSides(m);
       if (m.M.teams) return finish(m, m.score[0] === m.score[1] ? null : m.score[0] > m.score[1] ? 0 : 1);
       if (m.hide) return finish(m, 0); // not everybody was found
+      if (m.pg && m.pg.hunt) return finish(m, null); // it got away
       if (m.pg) { const l = [...m.players.values()].filter((p) => !p.gone); if (m.pg.game === 'race') return partyRace(m, l); const up = l.filter((p) => p.alive); for (const p of up) p.kills = Math.round(m.pg.t); m.pg.share = true; return finish(m, up[0] ? up[0].team : null); } // (everybody who is still standing has won)
       if (m.trust) return finish(m, 'traitor'); // out of time
       const l = [...m.players.values()].filter((p) => !p.gone).sort((a, b) => (m.mode === 'gun' ? b.lv - a.lv : b.lives - a.lives) || b.kills - a.kills);
@@ -1567,7 +1815,7 @@ function leaveMatch(c) {
   if (!m) return;
   const p = m.players.get(c.id);
   if (!p || p.gone) return;
-  p.gone = true; if (!m.over) tellVoices(m); if (p.soul) { p.soul = null; bcast(m, { t: 'soul', id: p.id, off: 1 }); }
+  untie(m, p); p.gone = true; if (!m.over) tellVoices(m); if (p.soul) { p.soul = null; bcast(m, { t: 'soul', id: p.id, off: 1 }); }
   if (m.trust && p.alive) { p.alive = false; if (letCrateGo(m, p)) tellCrates(m); trustEnd(m); }
   if (m.heist && dropGold(m, p)) tellGold(m);
   if (m.hide && p.alive && !m.over) { p.alive = false; hideEnd(m); }
@@ -1603,7 +1851,7 @@ function onMessage(c, raw) {
       c.name = clean(msg.name, 16);
       c.skin = SKINS.includes(msg.skin) ? msg.skin : 'kade';
       c.weapon = START(msg.weapon) ? msg.weapon : 'pistol';
-      c.look = cleanLook(msg.look);
+      c.look = cleanLook(msg.look); c.lift = msg.lift === 1; // (friends may pick this one up; older versions of the game don't know how)
       c.nameFx = /^name_[a-z0-9_]{2,24}$/.test(msg.nameFx) ? msg.nameFx : undefined;
       c.crown = Number.isInteger(msg.crown) && msg.crown > 0 ? Math.min(999, msg.crown) : undefined; // wearing the Victory Crown: wins in a row
       c.pet = /^pet_[a-z0-9_]{2,24}$/.test(msg.pet) ? msg.pet : undefined;
@@ -1611,7 +1859,7 @@ function onMessage(c, raw) {
       c.pick = /^pick_[a-z0-9_]{2,24}$/.test(msg.pick) ? msg.pick : undefined;
       c.pid = pidOf(msg.vid);
       c.banner = /^banner_[a-z0-9_]{2,24}$/.test(msg.banner) ? msg.banner : undefined;
-      send(c, { t: 'welcome', id: c.id, online: cfg.online ? cfg.online() : clients.size, teams: true, modes: true, trust: true, voice: true, heist: true, rooms: true, party: true, blocks: true, shop: !!cfg.sign, key: c.key, place: cfg.place, guns: (c.nx = c.z = msg.z === 1 ? 1 : 0) ? GUNS : undefined });
+      send(c, { t: 'welcome', id: c.id, online: cfg.online ? cfg.online() : clients.size, teams: true, modes: true, trust: true, voice: true, heist: true, rooms: true, party: true, blocks: true, hunt: true, lift: true, shop: !!cfg.sign, key: c.key, place: cfg.place, guns: (c.nx = c.z = msg.z === 1 ? 1 : 0) ? GUNS : undefined });
       loadRank(c, msg.rank);
       break;
     case 'plain': c.z = 0; break; // (this game can't read the small updates after all)
@@ -1662,6 +1910,11 @@ function onMessage(c, raw) {
       if (p && m.pg && !m.over) onPartyGame(m, p, msg, t);
       break;
     }
+    case 'lift': case 'cannon': {
+      const m = matches.get(c.matchId), p = m && m.players.get(c.id);
+      if (p && !m.over) (msg.t === 'lift' ? onLift : onCannon)(m, p, msg, t);
+      break;
+    }
     case 'env': {
       // carried off by a tornado, under water, knocked over by the quake: your own game saw it happen
       const m = matches.get(c.matchId), p = m && m.players.get(c.id), D = m && m.dis && m.dis.now;
@@ -1673,7 +1926,9 @@ function onMessage(c, raw) {
       const m = matches.get(c.matchId);
       const p = m && m.players.get(c.id);
       if (!p) return; p.seen = t; if (!p.alive || !isVec(msg.p)) return;
+      if (m.pg && m.pg.hunt && crewOf(m, p).k !== 3) { if (isNum(msg.yaw)) p.yaw = msg.yaw; if (isNum(msg.pitch)) p.pitch = Math.max(-1.2, Math.min(1.2, msg.pitch)); return; } // (on the boat: the server knows where you stand)
       // basic speed check: ignore teleports
+      if (p.by) { if (isNum(msg.yaw)) p.yaw = msg.yaw; if (isNum(msg.pitch)) p.pitch = Math.max(-1.2, Math.min(1.2, msg.pitch)); if (WEAPONS[msg.w] && p.allowed.has(msg.w)) p.w = msg.w; return; } // (on somebody's shoulders: they go where the other one goes)
       const last = p.hist[p.hist.length - 1];
       const dtS = Math.max(0.03, (t - last.t) / 1000);
       const moved = Math.hypot(msg.p[0] - p.p[0], msg.p[2] - p.p[2]);
@@ -1688,7 +1943,7 @@ function onMessage(c, raw) {
       }
       if (p.warp > t && m.pg) { /* set down somewhere else: the start, the last checkpoint, kick-off */ }
       else if (p.warp > t && Math.hypot(msg.p[0] - p.p[0], msg.p[2] - p.p[2]) < 40) p.warp = 0; // (stepping out of a wall where they came back)
-      else if (moved / dtS > (inCar || p.v >= 0 || seat || wasSeat ? 46 : 26) && moved > 2) return; // on foot: sprinting ~10, grappler / zipline ~20 m/s
+      else if (moved / dtS > (p.fast > t ? 85 : inCar || p.v >= 0 || seat || wasSeat ? 46 : 26) && moved > 2) return; // on foot: sprinting ~10, grappler / zipline ~20 m/s
       p.v = inCar ? msg.v : -1;
       p.sv = seat ? msg.sv : -1; p.ss = seat ? msg.ss : 0;
       p.vb = inCar && Number.isInteger(msg.vb) ? msg.vb & 3 : 0; // turbo, drifting
@@ -1709,16 +1964,17 @@ function onMessage(c, raw) {
       p.hist.push({ t, p: p.p });
       while (p.hist.length && t - p.hist[0].t > 1000) p.hist.shift();
       if (!p.hist.length) p.hist.push({ t, p: p.p });
+      if (p.has) { if (p.v >= 0 || p.sv >= 0) letDown(m, p, 'drop'); else carryAlong(m, p, t); } if (p.can !== undefined && (p.v >= 0 || p.sv >= 0)) leaveCannon(m, p);
       break;
     }
     case 'bots': {
       // where the bots you run are
       const m = matches.get(c.matchId);
-      if (!m || !Array.isArray(msg.l)) return; { const me = m.players.get(c.id); if (me) me.seen = t; }
+      if (!m || !Array.isArray(msg.l)) return; { const me = m.players.get(c.id); if (me) me.seen = t; } if (m.pg && m.pg.hunt) return;
       for (const q of msg.l.slice(0, 40)) {
         const p = Array.isArray(q) && m.players.get(q[0]);
         if (!p || !p.bot || p.host !== c.id || !p.alive || ![q[1], q[2], q[3], q[4], q[5]].every(isNum)) continue;
-        p.p = [q[1], Math.max(-30, Math.min(200, q[2])), q[3]]; p.yaw = q[4]; p.pitch = Math.max(-1.2, Math.min(1.2, q[5]));
+        if (p.by) continue; p.p = [q[1], Math.max(-30, Math.min(200, q[2])), q[3]]; p.yaw = q[4]; p.pitch = Math.max(-1.2, Math.min(1.2, q[5]));
         if (WEAPONS[q[6]]) p.w = q[6];
         p.c = q[7] ? 1 : 0;
         // riding along in somebody's car
@@ -2048,7 +2304,7 @@ function onMessage(c, raw) {
       if (!p || !p.alive || p.jugg || !Number.isInteger(msg.r) || msg.r < 0 || msg.r > 9999 || m.racks.has(msg.r)) return;
       m.racks.add(msg.r);
       p.before = p.allowed;
-      p.jugg = { visor: JUGG_VISOR, zones: { ...JUGG_ZONES }, air: JUGG_AIR }; // (the helmet has its own gas mask)
+      untie(m, p); p.jugg = { visor: JUGG_VISOR, zones: { ...JUGG_ZONES }, air: JUGG_AIR }; // (the helmet has its own gas mask)
       p.maxHp = 250; p.maxSh = 250; p.hp = 250; p.sh = 250; p.armor = 0;
       p.allowed = new Set(['minigun', 'pickaxe']);
       p.w = 'minigun';
@@ -2102,7 +2358,7 @@ function onMessage(c, raw) {
       const p = m && m.players.get(c.id);
       if (!p || !p.alive || p.turn || p.jugg || m.M) return;
       p.turn = t + 5600;
-      p.v = -1;
+      p.v = -1; untie(m, p);
       bcast(m, { t: 'turn', id: c.id }, c.id);
       break;
     }
