@@ -3,7 +3,7 @@
 // and validates every shot so players can't simply send "I killed everyone".
 'use strict';
 
-const VERSION = '3.97'; // shown on /health, so you can see which version is really running
+const VERSION = '3.99'; // shown on /health, so you can see which version is really running
 
 //#core-begin  (everything up to #core-end also runs INSIDE the game, for playing without internet: tools/make-core.mjs copies it)
 // ------------------------------------------------------------------ small updates
@@ -142,6 +142,8 @@ const MODES = {
   tag: { total: 8, time: 200, party: 6, as: 'party', game: 'tag' }, // Hot Potato: pass the bomb on before it goes off
   soccer: { teams: 2, total: 6, goal: 5, time: 180, party: 3, as: 'party', game: 'soccer' }, // Car Soccer, three against three
   hunt: { total: 4, coop: true, half: 240, r: 400, time: 720, party: 4, as: 'party', game: 'hunt' }, // Sea Monster Hunt: four on one boat against three monsters
+  park: { total: 12, half: 84, r: 400, time: 300, party: 8, as: 'party', game: 'park' }, // Trampoline Park, Star Rush: most points after five minutes
+  parkfree: { total: 12, half: 84, r: 400, time: 3600, party: 8, as: 'party', game: 'park', free: true }, // the same hall without a clock
   season: { teams: 2, total: 12, goal: 30, time: 240, back: 2, party: 6, as: 'tdm', only: 'blaster' }, // snowballs, eggs, water balloons, pumpkins: whatever the time of year brings
 };
 /** Gun Game: every elimination gives you the next one. An elimination with the last one wins. */
@@ -354,7 +356,7 @@ const towardsLand = (m, s) => { if (!m.water) return; const [x, z] = m.water.dry
 const ARENAS = [[1000,"west",-250,-250],[1131,"west",-250,-250],[1262,"west",-250,-250],[3931,"city",-250,-250],[4062,"city",-250,-250],[6862,"desert",-150,-250],[6993,"desert",250,-250],[8816,"snow",-150,50],[8947,"snow",-250,-250],[10770,"meadow",250,-50],[12724,"autumn",-150,50],[13701,"jungle",50,150],[14678,"neon",250,-150],[14809,"neon",-150,-150],[16632,"volcano",-250,-250],[17609,"night",-250,-250],[17740,"night",-250,50],[19563,"dusk",-250,-50],[20540,"rain",-250,150],[21517,"island",-150,50],[21648,"island",50,-150],[21779,"island",-50,150],[24579,"river",50,150],[24710,"river",50,-150],[24972,"river",-150,-50]];
 const ARENA_SIZE = 400, ARENA_R = 72;
 
-const lines = { 1: null, 2: null, 3: null, 4: null, tdm: null, gun: null, oitc: null, surv: null, trust: null, heist: null, hide: null, crazy: null, blocks: null, lava: null, race: null, tag: null, soccer: null, season: null, hunt: null };
+const lines = { 1: null, 2: null, 3: null, 4: null, tdm: null, gun: null, oitc: null, surv: null, trust: null, heist: null, hide: null, crazy: null, blocks: null, lava: null, race: null, tag: null, soccer: null, season: null, hunt: null, park: null, parkfree: null };
 for (const k of Object.keys(lines)) lines[k] = MODES[k] ? { key: k, mode: k, size: k === 'surv' ? 4 : 1, groups: [], at: null } : { key: k, mode: 'br', size: Number(k), groups: [], at: null };
 const heads = (L) => L.groups.reduce((n, g) => n + g.ids.length, 0);
 const TEAM_WAIT = cfg.TEAM_WAIT ?? 40; // seconds: after this, two groups play each other even if teams aren't full
@@ -427,7 +429,7 @@ function leaveParty(c) {
 }
 function onParty(c, msg) {
   if (!c.name || c.state === 'match') return;
-  const mode = ['surv', 'trust', 'heist', 'hide', 'crazy', 'blocks', 'lava', 'race', 'tag', 'soccer', 'season', 'hunt'].includes(msg.mode) ? msg.mode : 'br', size = mode === 'surv' ? 4 : mode === 'trust' ? 8 : mode !== 'br' ? MODES[mode].party : [2, 3, 4].includes(msg.size) ? msg.size : 2;
+  const mode = ['surv', 'trust', 'heist', 'hide', 'crazy', 'blocks', 'lava', 'race', 'tag', 'soccer', 'season', 'hunt', 'park', 'parkfree'].includes(msg.mode) ? msg.mode : 'br', size = mode === 'surv' ? 4 : mode === 'trust' ? 8 : mode !== 'br' ? MODES[mode].party : [2, 3, 4].includes(msg.size) ? msg.size : 2;
   if (msg.a === 'leave') { leaveLines(c.id); if (c.state === 'queue') c.state = 'lobby'; leaveParty(c); return; }
   if (msg.a === 'create' || msg.a === 'join') {
     let code = String(msg.code || '').toUpperCase().replace(/[^A-Z]/g, '').slice(0, 4);
@@ -581,7 +583,7 @@ function startMatch(teams, size = 1, mode = 'br', room = null) {
   if (game) startParty(m, game, ids);
   if (mode === 'hide') { m.hide = { prep: cfg.PREP ?? 20, spots: null, callT: 24, as: new Map() }; for (const p of players.values()) { p.seek = p.team === 1; p.sh = p.maxSh = 0; p.armor = 0; p.perk = null; p.hp = p.maxHp = 100; p.w = p.seek ? 'rifle' : 'pickaxe'; if (!p.bot) p.allowed = new Set(p.seek ? ['rifle', 'shotgun', 'pistol', 'pickaxe'] : ['pickaxe']); } }
   const startMsg = {
-    room: m.room || undefined, map: map || undefined, only: m.only || undefined, prep: m.hide ? m.hide.prep : m.pg ? m.pg.prep : undefined, game, season,
+    room: m.room || undefined, map: map || undefined, only: m.only || undefined, free: (M && M.free) || undefined, prep: m.hide ? m.hide.prep : m.pg ? m.pg.prep : undefined, game, season,
     t: 'start', matchId: id, seed, biome: m.biome, mapSize, structures: 0, size, mode, rule, crew: mode === 'heist' ? crew : undefined, arena: m.arena || undefined, goal: M ? (mode === 'gun' ? LADDER.length : M.goal) : undefined, ladder: mode === 'gun' ? LADDER : undefined, lives: M ? M.lives : undefined, bots: bn,
     players: [...players.values()].map((p) => ({ id: p.id, team: p.team, name: p.name, skin: p.skin, look: p.look, nameFx: p.nameFx, banner: p.banner, crown: p.crown, pet: p.pet, petLv: p.petLv, pick: p.pick, pid: p.bot ? undefined : (info.get(p.id) || {}).pid, bot: p.bot || undefined, skill: p.skill, host: p.host || undefined, spawn: p.p, w: p.bot ? p.w : undefined })),
   };
@@ -752,7 +754,7 @@ function finish(m, team) {
   m.over = true;
   const l = [...m.players.values()].filter((p) => !p.gone);
   const won = (p) => (m.pg && m.pg.share ? p.alive : m.hide ? p.team === team && !p.found : m.trust ? m.trust.roles.get(p.id) === team : p.team === team);
-  const worth = (p) => (won(p) ? 1e6 : 0) + (m.pg ? partyWorth(p) : 0) + (m.mode === 'gun' ? p.lv * 1e3 : m.mode === 'oitc' ? Math.max(0, p.lives) * 1e3 : 0) + (m.pg && m.pg.game !== 'soccer' && !m.pg.hunt ? 0 : p.kills * 10) - p.deaths * 0.01;
+  const worth = (p) => (won(p) ? 1e6 : 0) + (m.pg ? partyWorth(p) : 0) + (m.mode === 'gun' ? p.lv * 1e3 : m.mode === 'oitc' ? Math.max(0, p.lives) * 1e3 : 0) + (m.pg && m.pg.game !== 'soccer' && m.pg.game !== 'park' && !m.pg.hunt ? 0 : p.kills * 10) - p.deaths * 0.01;
   l.sort((a, b) => worth(b) - worth(a)).forEach((p, i) => { p.place = m.M.teams || m.trust || m.hide || (m.pg && m.pg.hunt) ? (won(p) ? 1 : 2) : m.mode === 'surv' || (m.pg && m.pg.share && won(p)) ? 1 : i + 1; });
   const top = l[0] || null;
   bcast(m, { t: 'end', mode: m.mode, game: m.pg ? m.pg.game : undefined, beasts: m.pg && m.pg.hunt ? m.pg.done : undefined, wave: m.mode === 'surv' ? m.wave : undefined, winner: team !== null && top ? top.id : null, team, score: m.M.teams ? m.score : undefined, rule: m.rule, done: m.trust ? m.trust.done : undefined, standings: l.map((p) => ({ id: p.id, role: m.trust ? m.trust.roles.get(p.id) : undefined, team: p.team, name: p.name, kills: p.kills, deaths: p.deaths, lv: p.lv, place: p.place, bot: p.bot || undefined })) });
@@ -1212,7 +1214,7 @@ function riseIf(m, p, c) {
 // ---- party games. Whoever is out is out; the games work out the obstacles, the server what counts (the same numbers are in src/game/party.ts)
 const seasonOf = (d) => { const m = d.getUTCMonth(); return m === 11 || m < 2 ? 'winter' : m < 5 ? 'spring' : m < 9 ? 'summer' : 'haunted'; };
 const SEASON_LOOK = { winter: 'snow', spring: 'meadow', summer: 'island', haunted: 'night' };
-const PG_LOOK = { blocks: 'amn', lava: 'h', race: 'amn', tag: 'bmn', soccer: 'amn', hunt: 'm' }; // (one of these at random: a meadow, an autumn wood, a beach, an islet in a river)
+const PG_LOOK = { blocks: 'amn', lava: 'h', race: 'amn', tag: 'bmn', soccer: 'amn', hunt: 'm', park: 'ai' }; // (one of these at random: a meadow, an autumn wood, a beach, an islet in a river)
 const lavaAt = (t) => (t < 4 ? -0.6 : t < 52 ? -0.6 + (t - 4) * 0.1125 : Math.min(9, 4.8 + (t - 52) * 0.006 + Math.max(0, t - 118) * 0.1));
 /** Colour Blocks: how long you get in round n, how long the other blocks are away, the break after it, and how high they are. */
 const BLOCKS = { high: 9, away: 2.6, rest: 1.3 };
@@ -1221,6 +1223,7 @@ const RACE = [[-70,-25.4,3],[-70,25.4,3],[-70,87.7,3],[-13,87.7,15],[-13,23.3,15
 const PITCH = { x: 26, z: 38, goal: 7, high: 5.2, deep: 5, r: 1.9 };
 /** Where the players of a party game start. */
 function partySpot(game, i, team, n) {
+  if (game === 'park') return { p: [...PARK.spawns[i % PARK.spawns.length]], yaw: 0 };
   if (game === 'soccer') return { p: [[-9, 0, 9][n % 3], 0, team ? 22 : -22], yaw: team ? Math.PI : 0 };
   if (game === 'race') return { p: [-74.2 + (i % 4) * 2.8, 3, -90 + Math.floor(i / 4) * 2.6], yaw: 0 };
   const a = (i / 8) * Math.PI * 2, r = game === 'lava' ? 18.5 : game === 'blocks' ? 9 : 15; return { p: [Math.sin(a) * r, game === 'blocks' ? BLOCKS.high : 0, Math.cos(a) * r], yaw: a + Math.PI };
@@ -1228,7 +1231,7 @@ function partySpot(game, i, team, n) {
 function startParty(m, game, ids) {
   const G = (m.pg = { game, prep: cfg.PREP ?? 6, t: 0, out: 0, idle: 0, it: null, fuse: 0, round: 0, safe: null, done: 0, endIn: 0, ball: null, stop: 0 }), k = [0, 0];
   ids.forEach((id, i) => { const p = m.players.get(id), s = partySpot(game, i, p.team, k[p.team]++ || 0); p.home = s; p.p = s.p; p.yaw = s.yaw; p.hist = [{ t: now(), p: s.p }]; p.cp = -1; p.sh = p.maxSh = 0; p.armor = 0; p.perk = null; p.hp = p.maxHp = 100; p.w = 'pickaxe'; p.warp = now() + 20000; if (!p.bot) p.allowed = new Set(['pickaxe']); });
-  if (game === 'soccer') G.ball = newBall(); if (game === 'hunt') startHunt(m, ids);
+  if (game === 'soccer') G.ball = newBall(); if (game === 'hunt') startHunt(m, ids); if (game === 'park') startPark(m);
 }
 const newBall = () => ({ p: [0, 3, 0], v: [0, 0, 0], by: null });
 const partyWorth = (p) => (p.pgOut ? p.pgOut * 10 : p.pgDone ? 1e4 - p.pgDone * 10 : p.alive ? 9e3 : 0) + (p.cp > 0 ? p.cp : 0);
@@ -1239,7 +1242,7 @@ function outOfParty(m, victim, why) {
 }
 /** Only one still in it? */
 function partyLeft(m) {
-  const G = m.pg; if (m.over || G.game === 'soccer' || G.game === 'race' || G.hunt) return;
+  const G = m.pg; if (m.over || G.game === 'soccer' || G.game === 'race' || G.game === 'park' || G.hunt) return;
   const l = [...m.players.values()].filter((p) => p.alive && !p.gone); if (l.length < 2) { for (const p of l) p.kills = Math.round(G.t); finish(m, l[0] ? l[0].team : null); }
 }
 function giveBomb(m, id, by) { const G = m.pg; G.it = id; G.safe = by; G.itAt = now(); bcast(m, { t: 'pg', a: 'it', id, by, fuse: +G.fuse.toFixed(1), of: G.of }); }
@@ -1269,7 +1272,7 @@ function tickParty(m, dt) {
     const run = all.filter((p) => !p.pgDone), real = run.some((p) => !p.bot); if (!G.first && all.some((p) => p.pgDone && !p.bot)) { G.first = true; if (real && m.left > 180) { m.left = 180; tellScore(m); bcast(m, { t: 'pg', a: 'last' }); } }
     if (G.done && !real) G.endIn += dt; if (G.done && (!run.length || (!real && (G.done >= 3 || G.endIn > 8)))) return partyRace(m, all);
   }
-  if (G.game === 'soccer') { tickBall(m, dt, all); if (m.over) return; }
+  if (G.game === 'soccer') { tickBall(m, dt, all); if (m.over) return; } if (G.game === 'park') { tickPark(m, dt, all); return; }
   // no real person left in it: nobody has to wait for the bots to sort it out
   if ((G.game === 'lava' || G.game === 'tag' || G.game === 'blocks') && !humans(m).some((p) => p.alive)) { G.idle += dt; if (G.idle > 5) { const w = pickOf(alive); for (const p of alive) p.kills = Math.round(G.t); finish(m, w ? w.team : null); } }
 }
@@ -1306,13 +1309,68 @@ function tickBall(m, dt, all) {
   bcast(m, { t: 'pg', a: 'ball', p: B.p.map((v) => +v.toFixed(2)), v: B.v.map((v) => +v.toFixed(2)) });
 }
 function onPartyGame(m, p, msg, t) {
-  const G = m.pg; if (!p.alive) return; if (G.hunt) return onHunt(m, p, msg, t); if (G.prep > 0) return;
+  const G = m.pg; if (!p.alive) return; if (G.hunt) return onHunt(m, p, msg, t); if (G.prep > 0) return; if (G.game === 'park') return onPark(m, p, msg, t);
   if (msg.a === 'push') {
     const q = m.players.get(msg.id); if (G.game === 'soccer' || !q || q === p || !q.alive || t - (p.pushT || 0) < 550) return; const dx = q.p[0] - p.p[0], dz = q.p[2] - p.p[2], d = Math.hypot(dx, dz); if (d > 3.6 || Math.abs(q.p[1] - p.p[1]) > 2) return;
     p.pushT = t; bcast(m, { t: 'pg', a: 'push', by: p.id, id: q.id, d: [+(dx / (d || 1)).toFixed(3), +(dz / (d || 1)).toFixed(3)] });
   } else if (msg.a === 'fell' && G.game === 'race') p.warp = t + 2500;
   else if (msg.a === 'cp' && G.game === 'race' && !p.pgDone && msg.n === p.cp + 1 && RACE[msg.n] && Math.hypot(p.p[0] - RACE[msg.n][0], p.p[2] - RACE[msg.n][1]) < 11 && Math.abs(p.p[1] - RACE[msg.n][2]) < 6 && t - (p.cpT || 0) > 900) {
     p.cp = msg.n; p.cpT = t; if (p.cp === RACE.length - 1) { p.pgDone = ++G.done; p.kills = Math.round(G.t); } bcast(m, { t: 'pg', a: 'cp', id: p.id, n: p.cp, done: p.pgDone, s: p.pgDone ? +G.t.toFixed(1) : undefined });
+  }
+}
+
+// ---- Trampoline Park. The game does the bouncing; the server says which stars are there, which trampolines glow, what is a point and when
+// something special happens. <park> below comes from the game's own plan of the hall.
+// <park> (made from app/src/game/parkplan.ts by app/tools/make-park.mjs: change it there)
+const PARK = {"stars":[[-18.9,5.8,-26.2,2],[-8.1,5.8,-26.2,2],[2.7,5.8,-26.2,2],[13.5,5.8,-26.2,2],[-13.5,7.1,-20.8,2],[-2.7,7.1,-20.8,2],[8.1,7.1,-20.8,2],[18.9,7.1,-20.8,2],[-18.9,8.2,-15.4,3],[-8.1,8.2,-15.4,3],[2.7,8.2,-15.4,3],[13.5,8.2,-15.4,3],[-13.5,5.8,-10,2],[-2.7,5.8,-10,2],[8.1,5.8,-10,2],[18.9,5.8,-10,2],[-18.9,7.1,-4.6,2],[-8.1,7.1,-4.6,2],[2.7,7.1,-4.6,2],[13.5,7.1,-4.6,2],[-13.5,8.2,0.8,3],[-2.7,8.2,0.8,3],[8.1,8.2,0.8,3],[18.9,8.2,0.8,3],[-18.9,5.8,6.2,2],[-8.1,5.8,6.2,2],[2.7,5.8,6.2,2],[13.5,5.8,6.2,2],[-16,10.2,17.5,3],[-14.5,13.8,17.5,5],[0,10.2,17.5,3],[1.5,13.8,17.5,5],[16,10.2,17.5,3],[17.5,13.8,17.5,5],[-68,10.7,13.8,2],[-66.35,10.7,13.8,2],[-64.7,10.7,13.8,2],[-63.05,10.7,13.8,2],[-55,4.5,9.8,3],[-52.75,12.72,24.1,2],[-60.4,10.4,16.9,3],[-10,13.1,35,3],[26,9.8,37.9,3],[-64,19.4,28,5],[-68,4.7,-12,2],[-62,4.7,-9,2],[-48,4.7,-14,2],[-51,4.7,5,2],[-69,4.7,-3,2],[-55,4.7,-6.5,2],[-58,8.2,-13.5,3],[-47.5,8.2,-4,3],[-65,2.85,-16.5,3],[-53,2.85,1,3],[-72,2.85,6,3],[-44.5,2.85,-18,3],[-60,2.85,-1,3],[-35.5,6.6,-4,2],[-35.5,6.6,-16,2],[-35.5,7,-31,3],[-54,13.4,-31,5],[-54,8.7,-27.4,2],[-54,7.2,-38.5,3],[-68,5.2,-47,3],[-61,5.2,-47,3],[-45,10.4,-33,2],[-45,9.2,-48.6,5],[-38,3,-44,3],[-48,3,-38,3],[-70,3,-36,3],[-60,3,-50,3],[53.8,6.8,-49.5,2],[53.8,6.8,-44,2],[53.8,6.8,-38.5,2],[53.8,6.8,-33,2],[44.25,6.4,-21.65,3],[59.55,6.4,-21.65,3],[54.45,6.4,-16.55,3],[69.75,6.4,-16.55,3],[49.35,6.4,-11.45,3],[64.65,6.4,-11.45,3],[44.25,6.4,-6.35,3],[59.55,6.4,-6.35,3],[58.39,4.9,19.86,3],[62.83,4.9,16.87,3],[63.86,4.9,11.61,3],[60.87,4.9,7.17,3],[55.61,4.9,6.14,3],[51.17,4.9,9.13,3],[50.14,4.9,14.39,3],[53.13,4.9,18.83,3],[57,6.4,13,5],[65,2.85,5,3],[48,2.85,21,3],[58.6,9.2,40,2],[57.6,13.2,40,3],[56.8,16.6,40,5],[68,18.4,40,5],[50,5.9,36,2],[50,5.9,44,2],[36.3,7.8,15,2],[36.3,9.2,19.4,3],[-19.5,5.6,48.4,2],[-7.6,5.4,49.5,3],[-0.2,5.7,49.5,2],[11.6,5.5,49.5,3],[22.2,6.9,50.5,2],[31.6,10.5,49.5,5],[32.4,6.8,38.6,2],[-2,4.3,35,2],[-25,7.7,27,2],[-3,7.7,37,2],[-14,11.1,36,3],[-3,11.1,32,3],[-24.7,6.6,17.6,2],[11,6.9,36,2],[25,6.9,36,2],[18,6.9,31,2],[12,6.7,29,2],[24,6.7,29,2],[18,7.7,37.6,3],[20,5.6,-37.4,2],[23.4,5.6,-34,2],[34.6,3.1,-34,2],[-35,4.7,17,3],[29,4.6,-47.5,2],[0,4.3,-40,1],[-22,4.3,-44,1],[40,4.3,-28,1],[-28.5,4.3,-4,1],[28.5,4.3,-4,1],[-39.8,4.3,2,1],[40,4.3,30,1],[-40,4.3,44,1],[42,4.3,-0.5,1],[0,4.3,42.6,1],[-22,4.3,-52,1],[72,4.3,-28,1]],"glow":[[0,-18.9,-26.2],[1,-13.5,-26.2],[2,-8.1,-26.2],[3,-2.7,-26.2],[4,2.7,-26.2],[5,8.1,-26.2],[6,13.5,-26.2],[7,18.9,-26.2],[8,-18.9,-20.8],[9,-13.5,-20.8],[10,-8.1,-20.8],[11,-2.7,-20.8],[12,2.7,-20.8],[13,8.1,-20.8],[14,13.5,-20.8],[15,18.9,-20.8],[16,-18.9,-15.4],[17,-13.5,-15.4],[18,-8.1,-15.4],[19,-2.7,-15.4],[20,2.7,-15.4],[21,8.1,-15.4],[22,13.5,-15.4],[23,18.9,-15.4],[24,-18.9,-10],[25,-13.5,-10],[26,-8.1,-10],[27,-2.7,-10],[28,2.7,-10],[29,8.1,-10],[30,13.5,-10],[31,18.9,-10],[32,-18.9,-4.6],[33,-13.5,-4.6],[34,-8.1,-4.6],[35,-2.7,-4.6],[36,2.7,-4.6],[37,8.1,-4.6],[38,13.5,-4.6],[39,18.9,-4.6],[40,-18.9,0.8],[41,-13.5,0.8],[42,-8.1,0.8],[43,-2.7,0.8],[44,2.7,0.8],[45,8.1,0.8],[46,13.5,0.8],[47,18.9,0.8],[48,-18.9,6.2],[49,-13.5,6.2],[50,-8.1,6.2],[51,-2.7,6.2],[52,2.7,6.2],[53,8.1,6.2],[54,13.5,6.2],[55,18.9,6.2]],"hoops":[[60.6,6.5,-49.5,4],[60.6,7.7,-44,5],[60.6,9.1,-38.5,7],[60.6,10.6,-33,9]],"spawns":[[0,3.2,-38.5],[2.3,3.2,-38.5],[-2.3,3.2,-38.5],[4.6,3.2,-38.5],[-4.6,3.2,-38.5],[6.9,3.2,-38.5],[-6.9,3.2,-38.5],[9.2,3.2,-38.5],[-9.2,3.2,-38.5],[11.5,3.2,-38.5],[0,3.2,-43],[2.3,3.2,-43],[-2.3,3.2,-43],[4.6,3.2,-43],[-4.6,3.2,-43],[6.9,3.2,-43],[-6.9,3.2,-43],[9.2,3.2,-43],[-9.2,3.2,-43],[11.5,3.2,-43]],"stamps":[[0,-10,28],[0,17.5,24],[-65.5,1.5,14],[-55,10,12],[-60.4,3,10],[52,40,14],[-58,-3,25],[-52.5,-40,26],[-54,-31,9],[-45,-42,14],[-35.5,-9,26],[58,-41,18],[57,-14,20],[57,13,13],[53.5,40,14],[36,17,9],[31,49,10],[-24,14,12],[18,33,16],[0,0,80]],"wall":[37.2,17,10],"most":64,"lit":3,"every":55,"len":20};
+// </park>
+const EVS = ['gold', 'moon', 'rain', 'glow'], FLIPS = [0, 1, 3, 6, 9, 12, 15];
+function startPark(m) {
+  const G = m.pg; G.free = !!m.M.free; G.on = new Set(); G.back = []; G.lit = []; G.ev = null; G.evIn = cfg.EVENT_T ?? PARK.every; G.bag = []; G.tell = 0; G.lead = null; G.leadT = 0;
+  for (const i of shuffled(PARK.stars.length).slice(0, starsOut(G))) G.on.add(i); while (G.lit.length < PARK.lit) lightUp(G);
+  for (const p of m.players.values()) { p.pts = 0; p.kills = 0; p.keys = []; p.pt = {}; p.did = new Set(); }
+}
+const starsOut = (G) => (G.free || (G.ev && G.ev.k === 'rain') ? PARK.stars.length : PARK.most);
+const shuffled = (n) => { const l = Array.from({ length: n }, (_, i) => i); for (let i = n - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [l[i], l[j]] = [l[j], l[i]]; } return l; };
+/** One more glowing trampoline, not right beside another one. */
+function lightUp(G, not) { const l = PARK.glow.filter((b) => b[0] !== not && !G.lit.includes(b[0])), far = l.filter((b) => !PARK.glow.some((q) => (G.lit.includes(q[0]) || q[0] === not) && Math.hypot(q[1] - b[1], q[2] - b[2]) < 8)); const b = pickOf(far.length ? far : l); if (b) G.lit.push(b[0]); }
+const parkOn = (G) => { let s = ''; for (let i = 0; i < PARK.stars.length; i += 4) { let v = 0; for (let k = 0; k < 4; k++) if (G.on.has(i + k)) v |= 1 << k; s += v.toString(16); } return s; };
+const parkSync = (m) => ({ t: 'pg', a: 'sync', on: parkOn(m.pg), lit: m.pg.lit, pts: [...m.players.values()].filter((p) => !p.gone).map((p) => [p.id, p.pts]), ev: m.pg.ev ? { k: m.pg.ev.k, left: +m.pg.ev.left.toFixed(1) } : null });
+function tickPark(m, dt, all) {
+  const G = m.pg; if ((G.tell -= dt) <= 0) { G.tell = 4; bcast(m, parkSync(m)); }
+  // stars that were taken come back, but somewhere else
+  const up = []; while (G.back.length && G.back[0] <= G.t) { G.back.shift(); if (G.on.size >= starsOut(G)) continue; const l = shuffled(PARK.stars.length).filter((i) => !G.on.has(i) && !(G.gone && G.gone.includes(i))), i = l[0] ?? shuffled(PARK.stars.length).find((q) => !G.on.has(q)); if (i === undefined) continue; G.on.add(i); up.push(i); } if (up.length) bcast(m, { t: 'pg', a: 'up', l: up });
+  if (G.ev) { G.ev.left -= dt; if (G.ev.left <= 0) { const k = G.ev.k; G.ev = null; G.evIn = PARK.every; bcast(m, { t: 'pg', a: 'event', k: null }); if (k === 'glow') { G.lit.length = Math.min(G.lit.length, PARK.lit); bcast(m, { t: 'pg', a: 'lit', l: G.lit }); } } }
+  else if ((G.evIn -= dt) <= 0 && m.left > 12) {
+    if (!G.bag.length) G.bag = shuffled(EVS.length).map((i) => EVS[i]); const k = G.bag.pop(); G.ev = { k, left: PARK.len }; bcast(m, { t: 'pg', a: 'event', k, s: PARK.len });
+    if (k === 'rain') { const l = []; for (let i = 0; i < PARK.stars.length; i++) if (!G.on.has(i)) { G.on.add(i); l.push(i); } G.back = []; bcast(m, { t: 'pg', a: 'up', l }); } if (k === 'glow') { while (G.lit.length < 14) lightUp(G); bcast(m, { t: 'pg', a: 'lit', l: G.lit }); }
+  }
+  if ((G.leadT -= dt) <= 0 && G.t > 15 && !G.free) { const l = all.slice().sort((a, b) => b.pts - a.pts); if (l[0] && l[0].id !== G.lead && l[0].pts > (l[1] ? l[1].pts : 0)) { G.lead = l[0].id; G.leadT = 6; bcast(m, { t: 'pg', a: 'lead', id: l[0].id }); } }
+}
+/** Points for somebody; in the golden time twice as many. */
+function parkPoints(m, p, v) { const G = m.pg, n = Math.max(1, Math.round(v)) * (G.ev && G.ev.k === 'gold' ? 2 : 1); p.pts += n; p.kills = p.pts; return n; }
+/** The same trick in the same place again and again is worth less and less. */
+function fresh(p, key) { let n = 0; for (const k of p.keys) if (k === key) n++; p.keys.push(key); if (p.keys.length > 8) p.keys.shift(); return 1 / (1 + n * 0.45); }
+function onPark(m, p, msg, t) {
+  const G = m.pg, T = p.pt, [x, y, z] = p.p, often = (k, ms) => { if (t - (T[k] || 0) < ms) return true; T[k] = t; return false; }, reach = p.bot ? 8 : 6.5; if (m.over) return;
+  if (msg.a === 'star') {
+    const s = Number.isInteger(msg.n) && PARK.stars[msg.n]; if (!s || !G.on.has(msg.n) || Math.hypot(s[0] - x, s[2] - z) > reach || Math.abs(s[1] - y - 0.95) > reach || often('star', 60)) return;
+    G.on.delete(msg.n); (G.gone ||= []).push(msg.n); if (G.gone.length > (G.free ? 0 : 12)) G.gone.shift(); if (G.on.size < starsOut(G)) G.back.push(G.t + (G.free ? 9 : 1.4)); const v = parkPoints(m, p, s[3]); bcast(m, { t: 'pg', a: 'star', id: p.id, n: msg.n, v, p: p.pts });
+  } else if (msg.a === 'bed') {
+    const b = PARK.glow.find((q) => q[0] === msg.n), i = G.lit.indexOf(msg.n); if (!b || i < 0 || Math.hypot(b[1] - x, b[2] - z) > reach) return; G.lit.splice(i, 1); if (G.lit.length < PARK.lit || (G.ev && G.ev.k === 'glow')) lightUp(G, msg.n); const v = parkPoints(m, p, 4); bcast(m, { t: 'pg', a: 'lit', l: G.lit, id: p.id, v, p: p.pts });
+  } else if (msg.a === 'dunk') {
+    const h = Number.isInteger(msg.n) && PARK.hoops[msg.n]; if (!h || Math.hypot(h[0] - x, h[2] - z) > 5 || y < h[1] - 5 || often('dunk', 1500)) return; const v = parkPoints(m, p, h[3] * fresh(p, 'dunk' + msg.n)); bcast(m, { t: 'pg', a: 'pts', id: p.id, k: 'dunk', n: msg.n, v, p: p.pts });
+  } else if (msg.a === 'trick') {
+    const n = msg.n; if (!Number.isInteger(n) || n < 1 || n > 6 || t - (T.trick || 0) < 360 * n) return; T.trick = t; const v = parkPoints(m, p, FLIPS[n] * fresh(p, `f${Math.round(x / 8)},${Math.round(z / 8)}`)); bcast(m, { t: 'pg', a: 'pts', id: p.id, k: 'flip', n, v, p: p.pts });
+  } else if (msg.a === 'stick') {
+    const w = PARK.wall; if (Math.abs(x - w[0]) > 6 || Math.abs(z - w[1]) > w[2] / 2 + 3 || often('stick', 2500)) return; const v = parkPoints(m, p, 3 * fresh(p, 'stick')); bcast(m, { t: 'pg', a: 'pts', id: p.id, k: 'stick', v, p: p.pts });
+  } else if (msg.a === 'did') {
+    const s = Number.isInteger(msg.n) && PARK.stamps[msg.n]; if (!s || p.did.has(msg.n) || Math.hypot(s[0] - x, s[1] - z) > s[2] + 7) return; p.did.add(msg.n); const c = p.did.size, v = parkPoints(m, p, c === PARK.stamps.length ? 60 : 6); bcast(m, { t: 'pg', a: 'did', id: p.id, n: msg.n, c, v, p: p.pts });
+  } else if (msg.a === 'flip') { if (often('flip', 90)) return; bcast(m, { t: 'pg', a: 'flip', id: p.id, d: ['front', 'back', 'left', 'right'].includes(msg.d) ? msg.d : 'back' }, p.id); }
+  else if (msg.a === 'throw') { const ok = (l) => Array.isArray(l) && l.length === 3 && l.every((v) => isNum(v) && Math.abs(v) < 200); if (!ok(msg.o) || !ok(msg.v) || often('throw', 250)) return; bcast(m, { t: 'pg', a: 'throw', id: p.id, o: msg.o, v: msg.v }, p.id); }
+  else if (msg.a === 'hit' || msg.a === 'push') {
+    const hit = msg.a === 'hit', q = m.players.get(msg.to); if (!q || q === p || !q.alive || q.gone || t - (T.hit || 0) < (hit ? 200 : 350)) return; const dx = q.p[0] - x, dz = q.p[2] - z, d = Math.hypot(dx, dz) || 1; if (d > (hit ? 48 : 4) || (!hit && Math.abs(q.p[1] - y) > 3)) return; T.hit = t;
+    const v = hit && t - (q.pt.hitAt || 0) > 900 ? parkPoints(m, p, 1) : 0; q.pt.hitAt = t; const k = hit ? 5.5 : 10; bcast(m, { t: 'pg', a: 'push', id: q.id, by: p.id, k, d: [+(dx / d).toFixed(3), +(dz / d).toFixed(3)] }); if (v) bcast(m, { t: 'pg', a: 'pts', id: p.id, k: 'hit', to: q.id, v, p: p.pts });
   }
 }
 
@@ -1623,8 +1681,8 @@ function onRoom(c, msg) {
   if (msg.a !== 'start') return;
   const ids = R.ids.filter((id) => clients.has(id) && clients.get(id).state === 'lobby'), S = R.set, M = MODES[S.mode];
   if (S.mode === 'surv' && ids.length > 4) return send(c, { t: 'roomerr', why: 'four' });
-  if ((['trust', 'heist'].includes(S.mode) || (M && M.game)) && ids.length > M.total) return send(c, { t: 'roomerr', why: 'many', n: M.total });
-  if (!S.bots && S.mode !== 'surv' && S.mode !== 'hunt' && ids.length < (S.mode === 'trust' ? 4 : 2)) return send(c, { t: 'roomerr', why: 'few' });
+  if ((['trust', 'heist'].includes(S.mode) || (M && M.game && M.game !== 'park')) && ids.length > M.total) return send(c, { t: 'roomerr', why: 'many', n: M.total });
+  if (!S.bots && S.mode !== 'surv' && S.mode !== 'hunt' && S.mode !== 'parkfree' && ids.length < (S.mode === 'trust' ? 4 : 2)) return send(c, { t: 'roomerr', why: 'few' });
   if (!S.bots && S.mode === 'br' && S.size > 1 && ids.length <= S.size) return send(c, { t: 'roomerr', why: 'teams' });
   if (!ids.length) return;
   const one = ids.sort(() => Math.random() - 0.5).map((id) => [id]);
@@ -1763,6 +1821,7 @@ function tickMatch(m, dt) {
       if (m.M.teams) return finish(m, m.score[0] === m.score[1] ? null : m.score[0] > m.score[1] ? 0 : 1);
       if (m.hide) return finish(m, 0); // not everybody was found
       if (m.pg && m.pg.hunt) return finish(m, null); // it got away
+      if (m.pg && m.pg.game === 'park') { const w = [...m.players.values()].filter((p) => !p.gone).sort((a, b) => b.pts - a.pts)[0]; return finish(m, w && w.pts > 0 ? w.team : null); }
       if (m.pg) { const l = [...m.players.values()].filter((p) => !p.gone); if (m.pg.game === 'race') return partyRace(m, l); const up = l.filter((p) => p.alive); for (const p of up) p.kills = Math.round(m.pg.t); m.pg.share = true; return finish(m, up[0] ? up[0].team : null); } // (everybody who is still standing has won)
       if (m.trust) return finish(m, 'traitor'); // out of time
       const l = [...m.players.values()].filter((p) => !p.gone).sort((a, b) => (m.mode === 'gun' ? b.lv - a.lv : b.lives - a.lives) || b.kills - a.kills);
@@ -1874,7 +1933,7 @@ function onMessage(c, raw) {
       c.pick = /^pick_[a-z0-9_]{2,24}$/.test(msg.pick) ? msg.pick : undefined;
       c.pid = pidOf(msg.vid);
       c.banner = /^banner_[a-z0-9_]{2,24}$/.test(msg.banner) ? msg.banner : undefined;
-      send(c, { t: 'welcome', id: c.id, online: cfg.online ? cfg.online() : clients.size, teams: true, modes: true, trust: true, voice: true, heist: true, rooms: true, party: true, blocks: true, hunt: true, lift: true, shop: !!cfg.sign, key: c.key, place: cfg.place, guns: (c.nx = c.z = msg.z === 1 ? 1 : 0) ? GUNS : undefined });
+      send(c, { t: 'welcome', id: c.id, online: cfg.online ? cfg.online() : clients.size, teams: true, modes: true, trust: true, voice: true, heist: true, rooms: true, party: true, blocks: true, hunt: true, park: true, lift: true, shop: !!cfg.sign, key: c.key, place: cfg.place, guns: (c.nx = c.z = msg.z === 1 ? 1 : 0) ? GUNS : undefined });
       loadRank(c, msg.rank);
       break;
     case 'plain': c.z = 0; break; // (this game can't read the small updates after all)
