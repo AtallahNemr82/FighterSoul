@@ -3,7 +3,7 @@
 // and validates every shot so players can't simply send "I killed everyone".
 'use strict';
 
-const VERSION = '3.93'; // shown on /health, so you can see which version is really running
+const VERSION = '3.94'; // shown on /health, so you can see which version is really running
 
 //#core-begin  (everything up to #core-end also runs INSIDE the game, for playing without internet: tools/make-core.mjs copies it)
 // ------------------------------------------------------------------ small updates
@@ -144,7 +144,7 @@ const MODES = {
   season: { teams: 2, total: 12, goal: 30, time: 240, back: 2, party: 6, as: 'tdm', only: 'blaster' }, // snowballs, eggs, water balloons, pumpkins: whatever the time of year brings
 };
 /** Gun Game: every elimination gives you the next one. An elimination with the last one wins. */
-const LADDER = ['rifle', 'smg', 'tactical', 'burst', 'lmg', 'revolver', 'shotgun', 'heavyar', 'silenced', 'dmr', 'autoshot', 'scoped', 'sniper', 'pistol', 'pickaxe'];
+const LADDER = ['rifle', 'hornet', 'tactical', 'falcon', 'lmg', 'revolver', 'double', 'pulsar', 'silenced', 'scout', 'arc', 'popper', 'sniper', 'pistol', 'pickaxe'];
 /** One crazy rule a day, the same for everybody (days change at midnight UTC). The game has the same list in src/game/crazy.ts. */
 const CRAZY = ['moon', 'chicken', 'heads', 'road', 'bounce', 'golden', 'jets', 'coffee'];
 const ruleOf = (at) => CRAZY[Math.floor(at / 86400e3) % CRAZY.length];
@@ -260,8 +260,10 @@ function onParty(c, msg) {
 // ---- bots: the server keeps their health like anybody's; the game of the player nearest to each one moves it and aims for it
 const BOT_NAMES = ['Rook', 'Mika', 'Dusty', 'Ziggy', 'Nova Lee', 'Tank', 'Pepper', 'Echo', 'Juno', 'Flint', 'Kiki', 'Moss', 'Raze', 'Biscuit', 'Onyx', 'Sable', 'Tiko', 'Wren', 'Cobalt', 'Domino', 'Fable', 'Gizmo', 'Hazel', 'Indie', 'Jax', 'Koda', 'Lark', 'Maple', 'Nix', 'Otis', 'Pixel P', 'Quill', 'Rusty', 'Sprocket', 'Tango', 'Umbra', 'Vex', 'Waffles', 'Yara', 'Zeph'];
 const BOT_SKINS = SKINS.filter((k) => !k.startsWith('win_') && k !== 'custom' && k !== 'pal');
-const BOT_GUNS = ['rifle', 'smg', 'tactical', 'shotgun', 'burst', 'dmr', 'lmg', 'revolver', 'silenced'].filter((w) => WEAPONS[w]);
+const BOT_GUNS = ['rifle', 'smg', 'tactical', 'shotgun', 'burst', 'dmr', 'lmg', 'revolver', 'silenced', 'hornet', 'falcon', 'lever', 'double', 'scout'].filter((w) => WEAPONS[w]);
 const pickOf = (l) => l[Math.floor(Math.random() * l.length)];
+/** Guns you may bring along: not what blows up, and nothing that is only found in matches. */
+const START = (w) => !!WEAPONS[w] && !['minigun', 'shrink', 'clucker', 'blaster'].includes(w) && ['hitscan', 'laser', 'bolt', 'melee'].includes(WEAPONS[w].type);
 const EVERY = { has: (w) => w !== 'minigun', add() {} }; // (a bot's game knows what it carries)
 const humans = (m) => [...m.players.values()].filter((p) => !p.bot && !p.gone && clients.has(p.id));
 /** The connected player closest to a spot; `cur` keeps it unless somebody is clearly closer (so it doesn't flip to and fro). */
@@ -341,7 +343,7 @@ function startMatch(teams, size = 1, mode = 'br', room = null) {
     players.set(cid, {
       id: cid, bot: !!c.bot, skill: c.skill, host: null, mul: c.bot ? 0.36 + c.skill * 0.36 : 1, team: T.k, name: c.name, skin: c.skin, look: c.look, nameFx: c.nameFx, banner: c.banner, crown: c.crown, pet: c.pet, petLv: c.petLv, pick: c.pick, p, yaw: a + Math.PI, pitch: 0, w: c.weapon,
       hp: C.hp, sh: C.perk === 'shield' ? 100 : 50, alive: true, perk: C.perk, lastHurt: 0, kills: 0, deaths: 0, place: 0, lv: 0, lives: M && M.lives ? M.lives : 0,
-      allowed: c.bot ? EVERY : new Set([c.weapon, C.weapon, 'shotgun', 'rifle', 'pistol', 'pickaxe'].filter((w) => WEAPONS[w] && w !== 'minigun' && ['hitscan', 'laser', 'melee'].includes(WEAPONS[w].type)).concat(C.perk === 'grenadier' ? ['frag'] : [])), // the minigun comes only with the Juggernaut suit
+      allowed: c.bot ? EVERY : new Set([c.weapon, C.weapon, 'shotgun', 'rifle', 'pistol', 'pickaxe'].filter(START).concat(C.perk === 'grenadier' ? ['frag'] : [])), // the minigun comes only with the Juggernaut suit
       maxHp: C.hp, maxSh: 100, jugg: null, v: -1, sv: -1, ss: 0, vy: 0, vs: 0, carHits: new Map(), lastHeal: 0, lastBlast: 0, lastPhit: 0,
       armor: C.armor,
       shots: [], lastBuild: 0, hist: [{ t: now(), p }],
@@ -525,7 +527,7 @@ function comeBack(m, p, swap = false) {
     if (q > bs) { bs = q; best = at; }
   }
   if (p.jugg) { const C = CHARS[p.skin] || CHARS.kade; p.jugg = null; p.maxHp = C.hp; p.maxSh = 100; p.armor = C.armor; p.allowed = p.before || p.allowed; } // (the suit is gone)
-  p.fx = null; p.mask = null; p.v = -1; p.sv = -1; p.alive = true; p.back = 0; p.turn = 0; p.hp = p.maxHp; p.sh = m.hide ? 0 : p.perk === 'shield' ? 100 : 50; p.p = best; p.hist = [{ t: now(), p: best }]; p.lastHurt = now(); p.safe = now() + 1500; p.warp = now() + 2500;
+  p.fx = null; p.burn = null; p.mask = null; p.v = -1; p.sv = -1; p.alive = true; p.back = 0; p.turn = 0; p.hp = p.maxHp; p.sh = m.hide ? 0 : p.perk === 'shield' ? 100 : 50; p.p = best; p.hist = [{ t: now(), p: best }]; p.lastHurt = now(); p.safe = now() + 1500; p.warp = now() + 2500;
   if (p.bot) p.host = hostFor(m, best, null) || p.host;
   bcast(m, { t: 'spawn', id: p.id, p: best, hp: p.hp, sh: p.sh, host: p.host || undefined });
   if (m.mode === 'gun' || m.mode === 'oitc') arm(m, p);
@@ -808,6 +810,20 @@ function checkEnd(m) {
 /** Small (shrink ray) or big (giant potion) for a while: everybody is told, and it changes how hard hits are. */
 function setFx(m, p, k, s) { if (!p.alive || p.jugg) return; p.fx = { k, until: now() + s * 1000 }; bcast(m, { t: 'fx', id: p.id, k, s }); }
 const fxOf = (p) => (p && p.fx && p.fx.until > now() ? p.fx.k : null);
+/** What some guns do besides hurting (weapons.json: fx, fxv, fxt): set alight, slow down, give health back. The jump of the arc gun is in onShot. */
+function gunFx(m, me, target, w, dmg) {
+  const t = now(), s = w.fxt;
+  if (w.fx === 'leech') { if (me.alive && !me.turn && !me.jugg) me.hp = Math.min(me.maxHp, me.hp + Math.max(1, Math.round(dmg * w.fxv))); return; }
+  if ((w.fx !== 'burn' && w.fx !== 'cold') || !target.alive || target.jugg || target.turn || target.safe > t) return;
+  if (w.fx === 'burn') target.burn = { by: me, until: t + s * 1000, next: target.burn ? target.burn.next : t + 500, n: (w.fxv / 2) * me.mul };
+  const said = target.said || (target.said = {}); // (a fast gun hits many times a second: say it now and then)
+  if (t - (said[w.fx] || 0) > 700) { said[w.fx] = t; bcast(m, { t: 'fx', id: target.id, k: w.fx, s }); }
+}
+/** On fire: a little every half second until it goes out. */
+function tickBurn(m, p) {
+  const B = p.burn, t = now(); if (!p.alive || p.jugg || p.turn || t > B.until) { p.burn = null; return; }
+  if (t >= B.next) { B.next += 500; applyDamage(m, p, B.n, B.by); }
+}
 function applyDamage(m, target, dmg, by, why) {
   if (m.pg) return;
   if (fxOf(target) === 'big') dmg *= 0.7; if (by && by !== target && fxOf(by) === 'small') dmg *= 0.6;
@@ -973,8 +989,8 @@ function onSoul(c, m, p, msg, t) {
 function riseIf(m, p, c) {
   const S = p.soul; if (!S || S.e < 100 || p.risen || m.over || p.alive) return;
   p.risen = true; p.soul = null; const s = m.storm, d = Math.hypot(S.p[0] - s.cx, S.p[2] - s.cz), k = d > s.r * 0.85 ? (s.r * 0.8) / (d || 1) : 1, at = [s.cx + (S.p[0] - s.cx) * k, 0, s.cz + (S.p[2] - s.cz) * k];
-  const C = CHARS[p.skin] || CHARS.kade; p.jugg = null; p.maxHp = C.hp; p.maxSh = 100; p.armor = C.armor; p.allowed = new Set([c.weapon, C.weapon, 'shotgun', 'rifle', 'pistol', 'pickaxe'].filter((w) => WEAPONS[w] && w !== 'minigun' && ['hitscan', 'laser', 'melee'].includes(WEAPONS[w].type)));
-  p.mask = null; p.v = p.sv = -1; p.alive = true; p.turn = 0; p.hp = Math.round(p.maxHp * 0.75); p.sh = 25; p.p = at; p.hist = [{ t: now(), p: at }]; p.lastHurt = now(); p.safe = now() + 2500; p.warp = now() + 3000; p.w = 'rifle';
+  const C = CHARS[p.skin] || CHARS.kade; p.jugg = null; p.maxHp = C.hp; p.maxSh = 100; p.armor = C.armor; p.allowed = new Set([c.weapon, C.weapon, 'shotgun', 'rifle', 'pistol', 'pickaxe'].filter(START));
+  p.burn = null; p.mask = null; p.v = p.sv = -1; p.alive = true; p.turn = 0; p.hp = Math.round(p.maxHp * 0.75); p.sh = 25; p.p = at; p.hist = [{ t: now(), p: at }]; p.lastHurt = now(); p.safe = now() + 2500; p.warp = now() + 3000; p.w = 'rifle';
   for (const q of m.players.values()) if (q === p || (m.size > 1 && q.team === p.team)) q.place = 0;
   bcast(m, { t: 'soul', id: p.id, off: 1 }); bcast(m, { t: 'spawn', id: p.id, p: at, hp: p.hp, sh: p.sh, soul: 1 });
 }
@@ -1086,7 +1102,7 @@ function onPartyGame(m, p, msg, t) {
 }
 
 // ---- private rooms: a code, and your own rules
-const rooms = new Map(), MAP_HALF = 50, ROOM_MAX = 20, ONLY = ['pistol', 'revolver', 'shotgun', 'sniper', 'smg', 'pickaxe'];
+const rooms = new Map(), MAP_HALF = 50, ROOM_MAX = 20, ONLY = ['pistol', 'revolver', 'shotgun', 'sniper', 'smg', 'pickaxe', 'rail', 'disc', 'popper'];
 const hashOf = (s) => { let h = 2166136261; for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619) >>> 0; return h; };
 const isMap = (s) => typeof s === 'string' && /^FS1[a-l][0-9A-Za-z]{3,3000}$/.test(s);
 // With several processes or servers, a code itself says where its room or team lives (one of 64 places), so friends always end up together.
@@ -1238,9 +1254,14 @@ function onShot(c, m, msg) {
     let dmg = (m.mode === 'oitc' && !me.jugg) || m.rule === 'golden' ? 999 : Math.round((m.rule === 'road' ? 0.35 : 1) * w.damage * (head ? w.headMult * sharp : 1) * falloff * me.mul);
     if (target.jugg) dmg = juggAbsorb(m, target, h.z, dmg);
     if (dmg > 0) dmgBy.set(target, (dmgBy.get(target) || 0) + dmg);
+    // lightning: on to the next two standing close (not where that would give somebody away, or hit the wrong one)
+    if (w.fx === 'chain' && dmg > 0 && !m.hide && !m.trust) {
+      const near = []; for (const q of m.players.values()) if (q !== me && q !== target && q.alive && !q.turn && !q.jugg && !dmgBy.has(q) && !friends(m, me, q)) { const l = Math.hypot(q.p[0] - target.p[0], q.p[1] - target.p[1], q.p[2] - target.p[2]); if (l < w.fxt) near.push([l, q]); }
+      for (const [, q] of near.sort((a, b) => a[0] - b[0]).slice(0, 2)) dmgBy.set(q, Math.round(dmg * w.fxv));
+    }
     if (msg.w === 'shrink') setFx(m, target, 'small', 8);
   }
-  for (const [target, dmg] of dmgBy) applyDamage(m, target, dmg, me);
+  for (const [target, dmg] of dmgBy) { applyDamage(m, target, dmg, me); if (w.fx) gunFx(m, me, target, w, dmg); }
 }
 
 function tickMatch(m, dt) {
@@ -1248,6 +1269,7 @@ function tickMatch(m, dt) {
   if (!humans(m).length) { m.over = true; log(`[match ${m.id}] everybody left`); matches.delete(m.id); return; }
   m.shareT -= dt;
   if (m.shareT <= 0) { m.shareT = 1.5; shareBots(m); tickBounty(m); }
+  for (const p of m.players.values()) if (p.burn) { tickBurn(m, p); if (m.over) return; }
   if (m.dis) tickDisaster(m, dt);
   if (m.hide) { tickHide(m, dt); if (m.over) return; }
   if (m.pg) { tickParty(m, dt); if (m.over) return; }
@@ -1368,7 +1390,7 @@ function onMessage(c, raw) {
       if (HOLD && msg.back && typeof msg.back === 'object' && comeOnline(c, msg.back)) break;
       c.name = clean(msg.name, 16);
       c.skin = SKINS.includes(msg.skin) ? msg.skin : 'kade';
-      c.weapon = WEAPONS[msg.weapon] && msg.weapon !== 'minigun' ? msg.weapon : 'pistol';
+      c.weapon = START(msg.weapon) ? msg.weapon : 'pistol';
       c.look = cleanLook(msg.look);
       c.nameFx = /^name_[a-z0-9_]{2,24}$/.test(msg.nameFx) ? msg.nameFx : undefined;
       c.crown = Number.isInteger(msg.crown) && msg.crown > 0 ? Math.min(999, msg.crown) : undefined; // wearing the Victory Crown: wins in a row
